@@ -55,6 +55,7 @@ def _cleanup_stale_sim_processes() -> None:
         "rover_sim/scripts/gap_confidence_evaluator.py",
         "rover_sim/scripts/theta_star_adaptive_dwa_planner.py",
         "rover_sim/scripts/mission_state_machine.py",
+        "rover_sim/scripts/mobile_dashboard.py",
         "ros_gz_bridge/parameter_bridge",
         "caterpillar_rsp_params.yaml",
         "rover_stereo.rviz",
@@ -123,6 +124,10 @@ def main() -> None:
     parser.add_argument("--simulate-camera-failure", action="store_true", help="Simulate camera calibration failure to test ToF-only fallback")
     parser.add_argument("--enable-rtabmap", action="store_true", help="Enable RTAB-Map RGB-D SLAM (default on when installed)")
     parser.add_argument("--disable-rtabmap", action="store_true", help="Disable RTAB-Map RGB-D SLAM even if installed")
+    parser.add_argument("--dashboard", action="store_true", help="Launch the phone dashboard HTTP/UDP gateway")
+    parser.add_argument("--dashboard-port", type=int, default=8080, help="Dashboard HTTP port (default 8080)")
+    parser.add_argument("--dashboard-no-camera", action="store_true", help="Serve the dashboard without an MJPEG camera feed")
+    parser.add_argument("--dashboard-no-beacon", action="store_true", help="Disable UDP auto-discovery beacon")
     parser.add_argument(
         "--compute-profile", choices=("i3", "i5"), default="i5",
         help="Vision/SLAM budget. 'i5' (default) uses 640x360 @12fps, 3 OpenCV threads and WLS; "
@@ -141,9 +146,9 @@ def main() -> None:
     # an i5 can afford more pixels, WLS filtering and parallel OpenCV.
     profiles = {
         "i3": {"width": 320, "height": 180, "fps": 8.0, "cv_threads": 1,
-               "wls": "false", "env_threads": 1, "rtab_rate": 5.0, "range_max": 4.0},
-        "i5": {"width": 640, "height": 360, "fps": 12.0, "cv_threads": 3,
-               "wls": "true", "env_threads": 4, "rtab_rate": 10.0, "range_max": 4.5},
+               "wls": "false", "env_threads": 1, "rtab_rate": 5.0, "range_max": 2.6},
+        "i5": {"width": 448, "height": 256, "fps": 10.0, "cv_threads": 2,
+               "wls": "true", "env_threads": 2, "rtab_rate": 6.0, "range_max": 2.6},
     }
     profile = profiles[args.compute_profile]
     n_threads = str(profile["env_threads"])
@@ -164,7 +169,10 @@ def main() -> None:
     bridge_cfg = os.path.join(pkg_root, "config", "ros_gz_bridge.yaml")
     rviz_cfg = os.path.join(pkg_root, "config", "rover_stereo.rviz")
     xacro_file = os.path.join(pkg_root, "urdf", "rover.urdf.xacro")
-    calib_file = os.path.join(pkg_root, "config", "ov9281_stereo_calib.yaml")
+    # Gazebo renders ideal distortion-free pinhole images; prefer the uncalibrated template so
+    # real-lens D1/D2/R1/R2 from config/ov9281_stereo_calib.yaml do not warp sim images.
+    _sim_tmpl = os.path.join(pkg_root, "config", "ov9281_stereo_calib.template.yaml")
+    calib_file = _sim_tmpl if os.path.exists(_sim_tmpl) else os.path.join(pkg_root, "config", "ov9281_stereo_calib.yaml")
     scripts_dir = os.path.join(pkg_root, "scripts")
 
     _prepend_env_path(env, "IGN_GAZEBO_RESOURCE_PATH", os.path.join(pkg_root, "models"))
@@ -257,8 +265,9 @@ def main() -> None:
         ("state_estimator.py", [
             "-p", f"use_ground_truth:={'true' if args.use_ground_truth else 'false'}",
             "-p", f"calibration_file:={calib_file}",
+            "-p", f"auto_aruco_lock:={'true' if args.scan_aruco_lock else 'false'}",
         ]),
-        ("obstacle_gap_mapper.py", []),
+        ("obstacle_gap_mapper.py", ["-p", "enable_slam_fusion:=false"]),
         ("gap_confidence_evaluator.py", []),
         ("theta_star_adaptive_dwa_planner.py", [
             "-p", f"max_linear_speed:={args.max_speed}",
@@ -282,6 +291,19 @@ def main() -> None:
             "--ros-args", "-p", "use_sim_time:=true",
         ] + extra_args
         _spawn(fname, cmd, required=True)
+
+    if args.dashboard:
+        dash_cmd = [
+            "python3", os.path.join(scripts_dir, "mobile_dashboard.py"),
+            "--port", str(args.dashboard_port),
+            "--use-sim-time",
+        ]
+        if args.dashboard_no_camera:
+            dash_cmd.append("--no-camera")
+        if args.dashboard_no_beacon:
+            dash_cmd.append("--no-beacon")
+        print(f"Launching phone dashboard on http://0.0.0.0:{args.dashboard_port} ...")
+        _spawn("mobile_dashboard.py", dash_cmd, required=False)
 
     rtabmap_wanted = not args.disable_rtabmap
     if args.enable_rtabmap:

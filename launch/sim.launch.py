@@ -22,7 +22,10 @@ def generate_launch_description():
     world_file = os.path.join(pkg_share, "worlds", "arena.sdf")
     bridge_config = os.path.join(pkg_share, "config", "ros_gz_bridge.yaml")
     rviz_config = os.path.join(pkg_share, "config", "rover_stereo.rviz")
-    calib_file = os.path.join(pkg_share, "config", "ov9281_stereo_calib.yaml")
+    # Gazebo renders ideal distortion-free pinhole images; use the uncalibrated template so
+    # real-lens D1/D2/R1/R2 from config/ov9281_stereo_calib.yaml do not warp sim images.
+    _sim_tmpl = os.path.join(pkg_share, "config", "ov9281_stereo_calib.template.yaml")
+    calib_file = _sim_tmpl if os.path.exists(_sim_tmpl) else os.path.join(pkg_share, "config", "ov9281_stereo_calib.yaml")
     models_dir = os.path.join(pkg_share, "models")
     plugins_dir = os.path.join(pkg_share, "plugins")
 

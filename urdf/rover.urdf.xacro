@@ -522,29 +522,9 @@
     <origin xyz="${stereo_x} ${-stereo_half_baseline} ${stereo_z}" rpy="0 ${stereo_pitch} 0"/>
   </joint>
 
-  <!-- 4x Sharp GP2Y0A21YK0F IR Distance Sensor Links -->
-  <xacro:macro name="sharp_ir_link" params="name x y z pitch">
-    <link name="${name}_link">
-      <visual>
-        <geometry><box size="0.015 0.030 0.014"/></geometry>
-        <material name="sensor_dark"/>
-      </visual>
-      <xacro:box_inertia m="0.01" x="0.015" y="0.030" z="0.014"/>
-    </link>
-    <joint name="${name}_joint" type="fixed">
-      <parent link="base_link"/>
-      <child link="${name}_link"/>
-      <origin xyz="${x} ${y} ${z}" rpy="0 ${pitch} 0"/>
-    </joint>
-  </xacro:macro>
-
-  <xacro:sharp_ir_link name="sharp_fl" x="0.320" y="0.175"  z="0.130" pitch="0.05"/>
-  <xacro:sharp_ir_link name="sharp_fr" x="0.320" y="-0.175" z="0.130" pitch="0.05"/>
-  <xacro:sharp_ir_link name="sharp_cl" x="0.320" y="0.135"  z="0.115" pitch="0.55"/>
-  <xacro:sharp_ir_link name="sharp_cr" x="0.320" y="-0.135" z="0.115" pitch="0.55"/>
-
-  <!-- 5x Laser ToF Ranging Sensors (2x Front 4m VL53L1X + 2x Centre Side 2m VL53L0X + 1x Rear 2m VL53L0X) -->
-  <xacro:macro name="tof_sensor_link" params="name x y z yaw">
+  <!-- 6x Laser ToF Ranging Sensors (2x Front 4m VL53L1X pitched 12 deg down +
+       2x Centre Side 2m VL53L1X + 2x Rear 2m VL53L1X). No Sharp IR. -->
+  <xacro:macro name="tof_sensor_link" params="name x y z yaw pitch:=0.0">
     <link name="${name}_link">
       <visual>
         <geometry><box size="0.010 0.022 0.014"/></geometry>
@@ -555,15 +535,16 @@
     <joint name="${name}_joint" type="fixed">
       <parent link="base_link"/>
       <child link="${name}_link"/>
-      <origin xyz="${x} ${y} ${z}" rpy="0 0 ${yaw}"/>
+      <origin xyz="${x} ${y} ${z}" rpy="0 ${pitch} ${yaw}"/>
     </joint>
   </xacro:macro>
 
-  <xacro:tof_sensor_link name="tof_fl"    x="0.288"  y="0.158"  z="0.140" yaw="0.0"/>
-  <xacro:tof_sensor_link name="tof_fr"    x="0.288"  y="-0.158" z="0.140" yaw="0.0"/>
-  <xacro:tof_sensor_link name="tof_left"  x="0.000"  y="0.192"  z="0.140" yaw="1.5708"/>
-  <xacro:tof_sensor_link name="tof_right" x="0.000"  y="-0.192" z="0.140" yaw="-1.5708"/>
-  <xacro:tof_sensor_link name="tof_rear"  x="-0.288" y="0.000"  z="0.134" yaw="3.14159"/>
+  <xacro:tof_sensor_link name="tof_fl"    x="0.288"  y="0.158"  z="0.140" yaw="0.0"     pitch="0.2094"/>
+  <xacro:tof_sensor_link name="tof_fr"    x="0.288"  y="-0.158" z="0.140" yaw="0.0"     pitch="0.2094"/>
+  <xacro:tof_sensor_link name="tof_left"  x="0.000"  y="0.192"  z="0.140" yaw="1.5708"  pitch="0.0"/>
+  <xacro:tof_sensor_link name="tof_right" x="0.000"  y="-0.192" z="0.140" yaw="-1.5708" pitch="0.0"/>
+  <xacro:tof_sensor_link name="tof_rl"    x="-0.288" y="0.158"  z="0.134" yaw="3.14159" pitch="0.0"/>
+  <xacro:tof_sensor_link name="tof_rr"    x="-0.288" y="-0.158" z="0.134" yaw="3.14159" pitch="0.0"/>
 
   <!-- MPU-6050 IMU Link (3-Axis Accelerometer + Gyroscope only, no compass per competition rules) -->
   <link name="imu_link">
@@ -627,7 +608,7 @@
       <update_rate>10</update_rate>
       <ignition_frame_id>stereo_left_link</ignition_frame_id>
       <camera>
-        <horizontal_fov>1.75</horizontal_fov>
+        <horizontal_fov>1.716</horizontal_fov>
         <image>
           <width>1280</width>
           <height>720</height>
@@ -647,7 +628,7 @@
       <update_rate>10</update_rate>
       <ignition_frame_id>stereo_right_link</ignition_frame_id>
       <camera>
-        <horizontal_fov>1.75</horizontal_fov>
+        <horizontal_fov>1.716</horizontal_fov>
         <image>
           <width>1280</width>
           <height>720</height>

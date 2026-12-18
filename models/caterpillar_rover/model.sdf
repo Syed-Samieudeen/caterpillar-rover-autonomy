@@ -266,7 +266,7 @@
         <update_rate>10</update_rate>
         <ignition_frame_id>stereo_left_link</ignition_frame_id>
         <camera>
-          <horizontal_fov>1.75</horizontal_fov>
+          <horizontal_fov>1.716</horizontal_fov>
           <image><width>1280</width><height>720</height><format>L8</format></image>
           <clip><near>0.10</near><far>15.0</far></clip>
               <noise><type>gaussian</type><mean>0</mean><stddev>0.005</stddev></noise>
@@ -302,7 +302,7 @@
         <update_rate>10</update_rate>
         <ignition_frame_id>stereo_right_link</ignition_frame_id>
         <camera>
-          <horizontal_fov>1.75</horizontal_fov>
+          <horizontal_fov>1.716</horizontal_fov>
           <image><width>1280</width><height>720</height><format>L8</format></image>
           <clip><near>0.10</near><far>15.0</far></clip>
               <noise><type>gaussian</type><mean>0</mean><stddev>0.005</stddev></noise>
@@ -310,40 +310,12 @@
         <always_on>1</always_on><visualize>false</visualize>
       </sensor>
 
-      <!-- 4x Sharp GP2Y0A21YK0F IR Distance Sensors (0.10m - 0.80m) -->
-      <visual name="sharp_fl_vis"><pose>0.312 0.175 0.130 0 0 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-      <sensor name="sharp_ir_fl" type="gpu_lidar">
-        <pose>0.320 0.175 0.130 0 0.05 0</pose><topic>sharp_ir/front_left</topic><update_rate>25</update_rate>
-        <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-        <always_on>1</always_on><visualize>false</visualize>
-      </sensor>
-
-      <visual name="sharp_fr_vis"><pose>0.312 -0.175 0.130 0 0 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-      <sensor name="sharp_ir_fr" type="gpu_lidar">
-        <pose>0.320 -0.175 0.130 0 0.05 0</pose><topic>sharp_ir/front_right</topic><update_rate>25</update_rate>
-        <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-        <always_on>1</always_on><visualize>false</visualize>
-      </sensor>
-
-      <visual name="sharp_cl_vis"><pose>0.312 0.135 0.115 0 0.55 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-      <sensor name="sharp_ir_crater_l" type="gpu_lidar">
-        <pose>0.320 0.135 0.115 0 0.55 0</pose><topic>sharp_ir/crater_left</topic><update_rate>25</update_rate>
-        <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-        <always_on>1</always_on><visualize>false</visualize>
-      </sensor>
-
-      <visual name="sharp_cr_vis"><pose>0.312 -0.135 0.115 0 0.55 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-      <sensor name="sharp_ir_crater_r" type="gpu_lidar">
-        <pose>0.320 -0.135 0.115 0 0.55 0</pose><topic>sharp_ir/crater_right</topic><update_rate>25</update_rate>
-        <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-        <always_on>1</always_on><visualize>false</visualize>
-      </sensor>
-
-      <!-- 5x Laser ToF Ranging Sensors recessed inside transparent-sheet electronics bay (14cm ground clearance) -->
-      <!-- 2x Front TOF400C VL53L1X (4.0m range, 27 deg FoV, i3-tuned 15Hz) -->
-      <visual name="tof_fl_vis"><pose>0.282 0.158 0.140 0 0 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
+      <!-- 6x VL53L1X ToF ring. Forward pair pitched 12 deg down for crater/edge
+           look-ahead; side and rear pairs face outwards. No Sharp IR sensors. -->
+      <!-- 2x Front VL53L1X (4.0m range, 27 deg FoV, 12 deg down-tilt) -->
+      <visual name="tof_fl_vis"><pose>0.282 0.158 0.140 0 0.2094 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
       <sensor name="tof_front_left" type="gpu_lidar">
-        <pose>0.288 0.158 0.140 0 0 0</pose>
+        <pose>0.288 0.158 0.140 0 0.2094 0</pose>
         <topic>tof/front_left</topic>
         <update_rate>15</update_rate>
         <ignition_frame_id>tof_fl_link</ignition_frame_id>
@@ -355,9 +327,9 @@
         <always_on>1</always_on><visualize>false</visualize>
       </sensor>
 
-      <visual name="tof_fr_vis"><pose>0.282 -0.158 0.140 0 0 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
+      <visual name="tof_fr_vis"><pose>0.282 -0.158 0.140 0 0.2094 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
       <sensor name="tof_front_right" type="gpu_lidar">
-        <pose>0.288 -0.158 0.140 0 0 0</pose>
+        <pose>0.288 -0.158 0.140 0 0.2094 0</pose>
         <topic>tof/front_right</topic>
         <update_rate>15</update_rate>
         <ignition_frame_id>tof_fr_link</ignition_frame_id>
@@ -369,7 +341,7 @@
         <always_on>1</always_on><visualize>false</visualize>
       </sensor>
 
-      <!-- 2x Centre Side VL53L0X (2.0m range, 25 deg FoV, recessed inside bay) -->
+      <!-- 2x Centre Side VL53L1X (2.0m range, 25 deg FoV, recessed inside bay) -->
       <visual name="tof_left_vis"><pose>0.000 0.186 0.140 0 0 0</pose><geometry><box><size>0.020 0.010 0.014</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
       <sensor name="tof_left" type="gpu_lidar">
         <pose>0.000 0.192 0.140 0 0 1.5708</pose>
@@ -398,13 +370,27 @@
         <always_on>1</always_on><visualize>false</visualize>
       </sensor>
 
-      <!-- 1x Rear VL53L0X (2.0m range, 25 deg FoV, recessed inside bay, clears hopper z>=0.140) -->
-      <visual name="tof_rear_vis"><pose>-0.282 0.000 0.134 0 0 0</pose><geometry><box><size>0.010 0.020 0.012</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
-      <sensor name="tof_rear" type="gpu_lidar">
-        <pose>-0.288 0.000 0.134 0 0 3.14159</pose>
-        <topic>tof/rear</topic>
+      <!-- 2x Rear VL53L1X (2.0m range, 25 deg FoV, clears hopper z>=0.134) -->
+      <visual name="tof_rl_vis"><pose>-0.282 0.158 0.134 0 0 0</pose><geometry><box><size>0.010 0.020 0.012</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
+      <sensor name="tof_rear_left" type="gpu_lidar">
+        <pose>-0.288 0.158 0.134 0 0 3.14159</pose>
+        <topic>tof/rear_left</topic>
         <update_rate>15</update_rate>
-        <ignition_frame_id>tof_rear_link</ignition_frame_id>
+        <ignition_frame_id>tof_rl_link</ignition_frame_id>
+        <lidar>
+          <scan><horizontal><samples>7</samples><resolution>1</resolution><min_angle>-0.218</min_angle><max_angle>0.218</max_angle></horizontal></scan>
+          <range><min>0.03</min><max>2.00</max><resolution>0.005</resolution></range>
+          <noise><type>gaussian</type><mean>0</mean><stddev>0.010</stddev></noise>
+        </lidar>
+        <always_on>1</always_on><visualize>false</visualize>
+      </sensor>
+
+      <visual name="tof_rr_vis"><pose>-0.282 -0.158 0.134 0 0 0</pose><geometry><box><size>0.010 0.020 0.012</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
+      <sensor name="tof_rear_right" type="gpu_lidar">
+        <pose>-0.288 -0.158 0.134 0 0 3.14159</pose>
+        <topic>tof/rear_right</topic>
+        <update_rate>15</update_rate>
+        <ignition_frame_id>tof_rr_link</ignition_frame_id>
         <lidar>
           <scan><horizontal><samples>7</samples><resolution>1</resolution><min_angle>-0.218</min_angle><max_angle>0.218</max_angle></horizontal></scan>
           <range><min>0.03</min><max>2.00</max><resolution>0.005</resolution></range>

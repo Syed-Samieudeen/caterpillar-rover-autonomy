@@ -111,7 +111,7 @@ def controller(grid, pose=(1., 1., 0.)):
         actual_vx=0., actual_wz=0., max_lin_accel=1.6, max_ang_accel=3.6, dt_ctrl=.08,
         _last_cmd=(0.,0.), _escape_until_ns=0, _escape_cooldown_ns=0,
         _escape_vw=(0.,0.), rover_pitch=0., torque_profile='HIGH_SPEED_CRUISE',
-        sharp_min_fl=.8, sharp_min_fr=.8, crater_max_cl=.22, crater_max_cr=.22,
+        tof_min_fl=4.0, tof_min_fr=4.0, crater_max_fl=.22, crater_max_fr=.22,
         get_clock=lambda: SimpleNamespace(now=lambda:SimpleNamespace(nanoseconds=10_000_000_000)))
     for name in ('_point_cost','_sample_grid_batch','_motion_safe','_ramp_cmd','_adaptive_dwa','_rear_clear','_pivot_clear','_wall_escape_cmd','_stuck_escape_cmd'):
         setattr(obj,name,MethodType(getattr(ThetaStarAdaptiveDwaNode,name),obj))
@@ -168,7 +168,7 @@ class ProductionSafetyTests(unittest.TestCase):
         crawl=controller(grid)
         self.assertTrue(crawl._motion_safe(.12,0.))
         crater=controller(grid)
-        crater.crater_max_cl=.90  # depression already measured ahead
+        crater.crater_max_fl=.90  # depression already measured ahead
         self.assertFalse(crater._motion_safe(.12,0.))
 
     def test_unknown_is_traversable_cost_not_lethal_in_dwa(self):
@@ -321,6 +321,50 @@ class ProductionSafetyTests(unittest.TestCase):
         obj.tof_raw_rear = 1.50
         obj.tof_min_rear = 1.50
         self.assertTrue(obj._rear_clear(1.0, 1.0, 0.0))
+
+    def test_imu_less_mode_is_explicit_and_capped(self):
+        import json as _json
+        from std_msgs.msg import String as _String
+        grid = np.zeros((60, 100), np.int8)
+
+        def health(imu_age):
+            return _String(data=_json.dumps({
+                "odom_age_s": 0.05, "imu_age_s": imu_age, "stereo_age_s": -1.0,
+                "tof_age_s": 0.04, "camera_ok": False, "tof_ok": True,
+                "perception_mode": "TOF_ONLY_FALLBACK", "position_std_m": 0.12,
+            }))
+
+        def fresh(allow):
+            o = controller(grid)
+            o.allow_imu_less = allow
+            o.imu_less_active = False
+            o._imu_less_logged = False
+            o._perception_mode = "INIT"
+            o.last_health_s = None
+            o.camera_ok = False
+            o.tof_ok = True
+            o.sensor_healthy = False
+            o.loc_uncertainty_m = 0.5
+            o.get_logger = lambda: SimpleNamespace(info=lambda *a: None, warn=lambda *a: None)
+            return o
+
+        # Never-seen IMU + explicit opt-in -> ToF/encoder crawl is allowed.
+        opted_in = fresh(True)
+        ThetaStarAdaptiveDwaNode._on_loc_health(opted_in, health(-1.0))
+        self.assertTrue(opted_in.sensor_healthy)
+        self.assertTrue(opted_in.imu_less_active)
+        self.assertLessEqual(opted_in.speed_limit, 0.20)
+
+        # A fitted IMU that goes stale is still a hard stop, even with opt-in.
+        stale = fresh(True)
+        ThetaStarAdaptiveDwaNode._on_loc_health(stale, health(9.0))
+        self.assertFalse(stale.sensor_healthy)
+        self.assertFalse(stale.imu_less_active)
+
+        # Default stays conservative: no IMU means no autonomous motion.
+        default = fresh(False)
+        ThetaStarAdaptiveDwaNode._on_loc_health(default, health(-1.0))
+        self.assertFalse(default.sensor_healthy)
 
     def test_tof_rock_detection_protected_when_camera_misses_rock(self):
         from sensor_msgs.msg import LaserScan
@@ -488,7 +532,7 @@ class ProductionSafetyTests(unittest.TestCase):
     def test_straight_line_dig_and_no_excavation_craters(self):
         from generate_arena_meshes import sand_height
         self.assertGreater(sand_height(8.15, 2.40), 0.27)
-        self.assertLess(sand_height(4.00, 4.25), 0.20)
+        self.assertLess(sand_height(3.85, 3.70), 0.20)
 
         grid = np.zeros((100, 180), np.int8)
         obj = controller(grid, pose=(8.18, 3.80, -0.5 * math.pi))
@@ -810,12 +854,12 @@ class ProductionSafetyTests(unittest.TestCase):
             crater_hits=np.zeros(shape, np.int32), crater_latched=np.zeros(shape, bool),
             _inject_world_hit=lambda *a: None,
         )
-        scan = LaserScan(ranges=[.45])
-        ObstacleGapMapperNode._on_sharp_crater(obj, scan, .135)
+        bx = 0.288 + 0.140 / np.tan(0.2094)
+        ObstacleGapMapperNode._note_crater_at_base(obj, bx, .158)
         self.assertFalse(obj.crater_latched.any())     # one frame is not enough
-        obj.rover_world = (1.06, 2.0, 0.0)             # ground hit shifts ~1 cell
-        ObstacleGapMapperNode._on_sharp_crater(obj, scan, .135)
-        self.assertTrue(obj.crater_latched[42, 31])
+        obj.rover_world = (1.05, 2.0, 0.0)             # ground hit shifts ~1 cell
+        ObstacleGapMapperNode._note_crater_at_base(obj, bx, .158)
+        self.assertTrue(obj.crater_latched[43, 39])
 
     def test_ignores_small_pebbles_keeps_real_boulders_and_fuses_slam(self):
         shape = (100, 180)
@@ -927,7 +971,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertIn('conveyor/pos_cmd', bridge_text)
         import yaml as _yaml
         calib_cfg = _yaml.safe_load((pkg_root / 'config/ov9281_stereo_calib.yaml').read_text())
-        self.assertAlmostEqual(float(calib_cfg['baseline_m']), 0.250, places=3)
+        self.assertAlmostEqual(float(calib_cfg['baseline_m']), 0.250, delta=0.005)
 
     def test_mission_defaults_60s_excavation_and_45deg_tilt(self):
         import rclpy

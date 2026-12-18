@@ -1,0 +1,9 @@
+left_dev: /dev/video2
+right_dev: /dev/video4
+excluded_builtin: /dev/video0
+width: 1280
+height: 720
+pixel_format: MJPG
+exposure: 140.0
+gain: 4.0
+measured_baseline_m: 0.25

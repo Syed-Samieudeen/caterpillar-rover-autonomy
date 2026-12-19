@@ -1,0 +1,7 @@
+left_device: /dev/video4
+left_usb_port: usb-0:5
+right_device: /dev/video2
+right_usb_port: usb-0:2
+excluded_webcam: /dev/video0
+note: Confirmed by stereo parallax sign (x_video4 - x_video2 = +243.7 px > 0 for upright
+  cameras).

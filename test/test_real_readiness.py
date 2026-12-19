@@ -5,10 +5,17 @@ import unittest
 from types import SimpleNamespace
 import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
-from stereo_depth_calibrator import fit_ground_plane_ransac
+from stereo_depth_calibrator import (
+    StableObjectTracker,
+    fit_ground_plane_ransac,
+    render_study_panel,
+    segment_depth_objects,
+)
+from stereo_calibration_tool import import_stereo_json_to_yaml
 from obstacle_gap_mapper import ObstacleGapMapperNode
 from arduino_hardware_bridge import ArduinoHardwareBridgeNode, twist_to_d_packet
 from ares_gamepad_teleop import compute_skid_steer_pwm, ServoRampState, format_direct_packet, select_profile
+from rl_navigator import OBS_DIM, RLNavigatorPolicy, extract_rl_obs
 from sensor_msgs.msg import LaserScan
 
 
@@ -62,18 +69,18 @@ class RealReadinessTests(unittest.TestCase):
         self.assertLess(float(np.max(np.abs(points @ n + d))), .005)
         self.assertGreater(abs(float(n[0])), .05)
 
-    def test_downward_ir_latches_near_edge_outside_competition_zone(self):
+    def test_downward_tof_latches_near_edge_outside_competition_zone(self):
         shape = (100, 180)
         obj = SimpleNamespace(rover_world=(1., 2., 0.), rover_pitch=0.,
             exclude_competition_crater_zones=False, RES_M=.05, nx=180, ny=100,
             crater_hits=np.zeros(shape, np.int32), crater_latched=np.zeros(shape, bool),
             _inject_world_hit=lambda *args: None)
-        scan = LaserScan(ranges=[.45])
-        ObstacleGapMapperNode._on_sharp_crater(obj, scan, .135)
+        bx = 0.288 + 0.140 / np.tan(0.2094)
+        ObstacleGapMapperNode._note_crater_at_base(obj, bx, .158)
         self.assertFalse(obj.crater_latched.any())
-        ObstacleGapMapperNode._on_sharp_crater(obj, scan, .135)
-        expected_x = 1.32 + .115 / np.tan(.55)
-        self.assertTrue(obj.crater_latched[int(2.135/.05), int(expected_x/.05)])
+        ObstacleGapMapperNode._note_crater_at_base(obj, bx, .158)
+        expected_x = 1.0 + bx
+        self.assertTrue(obj.crater_latched[int(2.158/.05), int(expected_x/.05)])
 
     def test_firmware_error_immediately_stops_and_reports(self):
         writes, reports = [], []
@@ -140,6 +147,89 @@ class RealReadinessTests(unittest.TestCase):
                 self.assertFalse(drv.hw_sync_verified)
             finally:
                 drv.destroy_node()
+        finally:
+            if did_init and rclpy.ok():
+                rclpy.shutdown()
+
+    def test_stereo_segmentation_tracker_and_json_import(self):
+        import json as _json
+        import tempfile
+        h, w = 180, 320
+        fx = fy = 267.0
+        depth = np.full((h, w), 3.0, dtype=np.float32)
+        depth[50:110, 40:100] = 0.95
+        depth[60:120, 180:250] = 1.75
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        xc = (xx - w * 0.5) * depth / fx
+        yc = (yy - h * 0.5) * depth / fy
+        conf = np.full((h, w), 0.90, dtype=np.float32)
+        objs, lbl = segment_depth_objects(depth, xc, yc, fx, fy, min_area_px=200, conf_map=conf, min_obj_conf=0.25)
+        self.assertGreaterEqual(len(objs), 2)
+        self.assertAlmostEqual(objs[0]["z_m"], 0.95, delta=0.04)
+
+        tr = StableObjectTracker(alpha=0.5, max_missed=2, min_hits=2, max_tracks=4)
+        self.assertEqual(tr.update(objs), [])
+        tracked = tr.update(objs)
+        self.assertGreaterEqual(len(tracked), 2)
+        panel = render_study_panel(np.full((h, w), 120, dtype=np.uint8), depth, tracked, lbl, 0, 0.35, 4.5, 90.0)
+        self.assertEqual(panel.shape, (h, w * 2 + 64, 3))
+
+        with tempfile.TemporaryDirectory() as td:
+            src = pathlib.Path(td) / "bench.json"
+            out = pathlib.Path(td) / "bench.yaml"
+            eye3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+            src.write_text(_json.dumps({
+                "size": [640, 480], "baseline_m": 0.25, "stereo_rms_px": 0.4, "epipolar_rms_px": 0.3,
+                "K1": [[300, 0, 320], [0, 300, 240], [0, 0, 1]], "D1": [[0, 0, 0, 0, 0]],
+                "K2": [[300, 0, 320], [0, 300, 240], [0, 0, 1]], "D2": [[0, 0, 0, 0, 0]],
+                "R": eye3, "T": [-0.25, 0, 0], "R1": eye3, "R2": eye3,
+                "P1": [[300, 0, 320, 0], [0, 300, 240, 0], [0, 0, 1, 0]],
+                "P2": [[300, 0, 320, -75], [0, 300, 240, 0], [0, 0, 1, 0]],
+                "Q": [[1, 0, 0, -320], [0, 1, 0, -240], [0, 0, 0, 300], [0, 0, 4, 0]],
+            }))
+            cfg = import_stereo_json_to_yaml(str(src), str(out))
+            self.assertAlmostEqual(cfg["baseline_m"], 0.25, places=3)
+            self.assertTrue(out.exists())
+
+    def test_rl_navigator_policy_and_obs(self):
+        pkg_root = pathlib.Path(__file__).resolve().parents[1]
+        pol_path = pkg_root / "config" / "rl_nav_policy.npz"
+        self.assertTrue(pol_path.exists(), f"Missing trained RL policy at {pol_path}")
+        pol = RLNavigatorPolicy.load(str(pol_path))
+        self.assertIsNotNone(pol)
+
+        grid_open = np.zeros((100, 180), dtype=np.int8)
+        obs_open = extract_rl_obs(grid_open, 0.05, (1.5, 2.5, 0.0), (7.5, 2.5), 0.30, 0.0, 0.0, 0.15)
+        self.assertEqual(obs_open.shape, (OBS_DIM,))
+        self.assertTrue(np.all(np.isfinite(obs_open)))
+        self.assertGreater(float(obs_open[8]), 0.80)  # center ray wide open
+
+        grid_blk = grid_open.copy()
+        grid_blk[44:56, 46:54] = 100  # obstacle directly ahead at x ~ 2.4 m (0.9 m away)
+        obs_blk = extract_rl_obs(grid_blk, 0.05, (1.5, 2.5, 0.0), (7.5, 2.5), 0.30, 0.0, 0.0, 0.15)
+        self.assertLess(float(obs_blk[8]), 0.50)
+
+        v, w = pol.predict_vw(obs_blk, max_speed=0.62, max_omega=1.55)
+        self.assertTrue(np.isfinite(v) and np.isfinite(w))
+        self.assertGreaterEqual(v, 0.0)
+        self.assertLessEqual(v, 0.62)
+        self.assertLessEqual(abs(w), 1.55)
+
+        import rclpy
+        from theta_star_adaptive_dwa_planner import ThetaStarAdaptiveDwaNode
+        did_init = not rclpy.ok()
+        if did_init:
+            rclpy.init()
+        try:
+            node = ThetaStarAdaptiveDwaNode()
+            try:
+                node.grid_np = grid_blk
+                node.costmap = SimpleNamespace(info=SimpleNamespace(resolution=0.05, width=180, height=100))
+                route = node._lazy_theta_star((1.5, 2.5), (7.5, 2.5))
+                self.assertGreaterEqual(len(route), 2)
+                self.assertIsNotNone(node.rl_policy)
+            finally:
+                node.destroy_node()
         finally:
             if did_init and rclpy.ok():
                 rclpy.shutdown()

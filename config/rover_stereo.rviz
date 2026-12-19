@@ -119,6 +119,12 @@ Visualization Manager:
       Topic:
         Value: /stereo/debug_image
       Normalize Range: true
+    - Class: rviz_default_plugins/Image
+      Enabled: true
+      Name: Stereo_Study_Segmented_View
+      Topic:
+        Value: /stereo/study_image
+      Normalize Range: true
   Global Options:
     Background Color: 245; 247; 250
     Fixed Frame: world

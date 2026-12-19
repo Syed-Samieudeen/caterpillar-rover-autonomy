@@ -31,9 +31,9 @@ SAND_DEPTH_Z = 0.30    # m (~30 cm depth of tilled, dry sand)
 
 # Fixed craters: (x_m, y_m, diameter_m, depth_m, rim_height_m) — Excavation Zone (x >= 7.5m) has no craters
 CRATERS = [
-    (4.00, 4.25, 0.50, 0.14, 0.028),  # Obstacle Zone top ("50cm crater" on diagram)
-    (3.90, 2.40, 0.48, 0.12, 0.024),  # Obstacle Zone mid-left
-    (5.95, 3.45, 0.44, 0.10, 0.020),  # Obstacle Zone right
+    (3.85, 3.70, 0.48, 0.13, 0.024),  # Obstacle Zone upper-left (>=1.30m clear of North wall)
+    (4.35, 1.45, 0.46, 0.12, 0.022),  # Obstacle Zone lower-mid (>=1.45m clear of South wall)
+    (6.10, 2.75, 0.44, 0.11, 0.020),  # Obstacle Zone right-center (>=1.40m clear of Excavation)
 ]
 
 # Fixed boulders: (stem, radius_xy_m, height_z_m, seed)

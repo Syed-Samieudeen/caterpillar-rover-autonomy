@@ -192,6 +192,8 @@ class StateEstimatorNode(Node):
         if self.enable_aruco:
             self.aruco_dict = cv2.aruco.Dictionary_get(cv2.aruco.DICT_4X4_50)
             self.aruco_params = cv2.aruco.DetectorParameters_create()
+            self.aruco_params.minMarkerPerimeterRate = 0.06
+            self.aruco_params.errorCorrectionRate = 0.4
 
         self.tf_broadcaster = TransformBroadcaster(self)
         self.odom_pub = self.create_publisher(Odometry, "odometry/filtered", 20)
@@ -209,7 +211,8 @@ class StateEstimatorNode(Node):
         self.create_subscription(CameraInfo, "stereo/left_rect/camera_info", self._on_rect_info, 5)
         self.create_subscription(Image, "stereo/depth_image", self._on_depth_img, 5)
         self.create_subscription(String, "stereo/status", self._on_stereo_status, 5)
-        for tof_topic in ("tof/front_left", "tof/front_right", "tof/left", "tof/right", "tof/rear"):
+        for tof_topic in ("tof/front_left", "tof/front_right", "tof/left", "tof/right",
+                          "tof/rear_left", "tof/rear_right"):
             self.create_subscription(LaserScan, tof_topic, self._on_tof_heartbeat, 5)
 
         self.create_timer(0.04, self._publish_state)  # 25 Hz TF + filtered odom
@@ -467,9 +470,9 @@ class StateEstimatorNode(Node):
             return
 
         dt = t_d - self.prev_vo_t
-        if dt <= 0.0:
+        if dt <= 0.0 or dt < 0.13:
             return
-        if dt < 0.05 or dt > 0.45:
+        if dt > 0.55:
             self.prev_vo_t = t_d
             self.prev_vo_pose = self.filter.state.copy()
             self.prev_vo_cov = self.filter.P.copy()
@@ -488,7 +491,7 @@ class StateEstimatorNode(Node):
 
         valid_mask = ((self.prev_vo_depth > 400) & (self.prev_vo_depth < 4000)).astype(np.uint8) * 255
         pts0 = cv2.goodFeaturesToTrack(
-            self.prev_vo_gray, maxCorners=80, qualityLevel=0.01, minDistance=10, mask=valid_mask
+            self.prev_vo_gray, maxCorners=50, qualityLevel=0.015, minDistance=12, mask=valid_mask
         )
         if pts0 is None or len(pts0) < 10:
             self.prev_vo_t = t_d
@@ -588,8 +591,9 @@ class StateEstimatorNode(Node):
                 measured = [anchor[0] + cy * dx_base - sy * dy_base,
                             anchor[1] + sy * dx_base + cy * dy_base,
                             normalize_angle(anchor[2] + dyaw_vo)]
-                # Include the correlated anchor uncertainty; avoid fixed-gain pose blending.
-                noise = np.diag([.025**2, .035**2, .025**2]) + self.prev_vo_cov
+                # Trust gyro for heading: sand PnP yaw jitter accumulates drift across frames,
+                # while translational VO (dx, dy) stays tight to measure wheelspin slip.
+                noise = np.diag([.030**2, .045**2, .450**2]) + self.prev_vo_cov
                 if self.filter.update(measured, noise):
                     self.x, self.y, self.yaw = self.filter.state
                 self.vo_updates += 1
@@ -626,7 +630,10 @@ class StateEstimatorNode(Node):
         for idx, mid in enumerate(ids.flatten()):
             if int(mid) not in self.aruco_map:
                 continue
-            ok, rvec, tvec = cv2.solvePnP(obj_corners, corners[idx][0].astype(np.float64), K, self.dist_coeffs)
+            ok, rvec, tvec = cv2.solvePnP(
+                obj_corners, corners[idx][0].astype(np.float64), K, self.dist_coeffs,
+                flags=cv2.SOLVEPNP_IPPE_SQUARE,
+            )
             if not ok:
                 continue
             dist = float(np.linalg.norm(tvec))
@@ -673,8 +680,8 @@ class StateEstimatorNode(Node):
                         )
                         continue
 
-            # Gate outliers (>1.5 m from filter estimate) and apply smooth update
-            if math.hypot(est_x - self.x, est_y - self.y) < 1.50:
+            # Gate outliers (>1.5 m or >45 deg yaw jump from filter estimate) and apply smooth update
+            if math.hypot(est_x - self.x, est_y - self.y) < 1.50 and abs(normalize_angle(cam_wyaw - self.yaw)) < 0.75:
                 if self.filter.update([est_x, est_y, cam_wyaw], np.diag([.05**2, .05**2, .05**2])):
                     self.x, self.y, self.yaw = self.filter.state
                     self.aruco_locked = True

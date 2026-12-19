@@ -9,8 +9,10 @@ Bridges Intel i3 Mini PC ROS 2 topics to the onboard Arduino Mega 2560 microcont
     `actuator/conveyor_cmd` (Float32), `actuator/hopper_dump` (Bool)
   - Sends UART packets: `CMD,<vx>,<wz>,<conv_duty>,<dump_flag>,<conv_angle>\n`,
     `WCMD,<fl>,<fr>,<rl>,<rr>\n`, `PWM,<fl>,<fr>,<rl>,<rr>\n`, `RST\n` (with 500ms deadman timeout)
-  - Reads UART telemetry (`TEL,...` and `ENC,<dt_ms>,<c_fl>,<c_fr>,<c_rl>,<c_rr>,<v_fl>,<v_fr>,<v_rl>,<v_rr>,<estop>\n`)
-    and publishes standard ROS 2 `odom`, `imu`, `sharp_ir/*`, `safety/estop`, `power/telemetry`,
+  - Reads UART telemetry (`TEL2,<v>,<w>,<volts>,<amps|nan>,<estop>`,
+    `TOF,<fl>,<fr>,<l>,<r>,<rl>,<rr>`,
+    and `ENC,<dt_ms>,<c_fl>,<c_fr>,<c_rl>,<c_rr>,<v_fl>,<v_fr>,<v_rl>,<v_rr>,<estop>`)
+    and publishes standard ROS 2 `odom`, `tof/*`, `safety/estop`, `power/telemetry`,
     `encoder/wheel_counts`, `encoder/wheel_speeds`, and `hardware/serial_ok`.
 """
 
@@ -75,7 +77,7 @@ def twist_to_d_packet(
 
 
 class ArduinoHardwareBridgeNode(Node):
-    """Serial ROS 2 bridge for Arduino Mega + BTS7960B + Rhino IG32 + Sharp IR + IMU."""
+    """Serial ROS 2 bridge for Arduino Mega + BTS7960B + Rhino IG32 + 6x VL53L1X ToF."""
 
     def __init__(self) -> None:
         super().__init__("arduino_hardware_bridge")
@@ -152,17 +154,14 @@ class ArduinoHardwareBridgeNode(Node):
         self.wheel_speeds_pub = self.create_publisher(Float32MultiArray, "encoder/wheel_speeds", 20)
         self.fault_pub = self.create_publisher(String, "hardware/fault", 10)
         self.power_pub = self.create_publisher(String, "power/telemetry", 5)
-        self.ir_pubs = {
-            "fl": self.create_publisher(LaserScan, "sharp_ir/front_left", 10),
-            "fr": self.create_publisher(LaserScan, "sharp_ir/front_right", 10),
-            "cl": self.create_publisher(LaserScan, "sharp_ir/crater_left", 10),
-            "cr": self.create_publisher(LaserScan, "sharp_ir/crater_right", 10),
-        }
         self.tof_pubs = {
             "fl": (self.create_publisher(LaserScan, "tof/front_left", 10), "tof_fl_link", 0.04, 4.00, 0.2356),
             "fr": (self.create_publisher(LaserScan, "tof/front_right", 10), "tof_fr_link", 0.04, 4.00, 0.2356),
             "left": (self.create_publisher(LaserScan, "tof/left", 10), "tof_left_link", 0.03, 2.00, 0.218),
             "right": (self.create_publisher(LaserScan, "tof/right", 10), "tof_right_link", 0.03, 2.00, 0.218),
+            "rear_left": (self.create_publisher(LaserScan, "tof/rear_left", 10), "tof_rl_link", 0.03, 2.00, 0.218),
+            "rear_right": (self.create_publisher(LaserScan, "tof/rear_right", 10), "tof_rr_link", 0.03, 2.00, 0.218),
+            # Combined rear range for the existing reverse-clearance checks.
             "rear": (self.create_publisher(LaserScan, "tof/rear", 10), "tof_rear_link", 0.03, 2.00, 0.218),
         }
 
@@ -208,18 +207,6 @@ class ArduinoHardwareBridgeNode(Node):
 
     def _on_dump(self, msg: Bool) -> None:
         self.dump_open = bool(msg.data)
-
-    def _pub_ir(self, key: str, dist_m: float, stamp) -> None:
-        sc = LaserScan()
-        sc.header.stamp = stamp
-        sc.header.frame_id = f"sharp_{key}_link"
-        sc.angle_min = -0.02
-        sc.angle_max = 0.02
-        sc.angle_increment = 0.04
-        sc.range_min = 0.10
-        sc.range_max = 0.80
-        sc.ranges = [float(max(0.10, min(0.80, dist_m)))]
-        self.ir_pubs[key].publish(sc)
 
     def _pub_tof(self, key: str, dist_m: float, stamp) -> None:
         if not math.isfinite(dist_m) or dist_m <= 0.0:
@@ -403,27 +390,49 @@ class ArduinoHardwareBridgeNode(Node):
         if len(parts) < 6:
             return
         try:
-            vals = [float(parts[i]) for i in range(1, 6)]
+            vals = [float(v) for v in parts[1:]]
         except ValueError:
+            return
+        if len(vals) == 5:
+            # Legacy 5-sensor packet: fl, fr, l, r, rear
+            keys = ("fl", "fr", "left", "right", "rear")
+        elif len(vals) == 6:
+            # 6-point ring: fl, fr, l, r, rl, rr
+            keys = ("fl", "fr", "left", "right", "rear_left", "rear_right")
+        else:
             return
         self.last_tel_ns = now_ns
         stamp = self.get_clock().now().to_msg()
-        for key, dist_m in zip(("fl", "fr", "left", "right", "rear"), vals):
+        for key, dist_m in zip(keys, vals):
             self._pub_tof(key, dist_m, stamp)
+        if len(vals) == 6:
+            rear = min(vals[4], vals[5])
+            self._pub_tof("rear", rear if math.isfinite(rear) else float("nan"), stamp)
 
     def _parse_telemetry(self, line: str, now_ns: int) -> None:
         parts = line.split(",")
-        if len(parts) < 16:
-            return
+        is_v2 = line.startswith("TEL2,")
         try:
-            v_enc = float(parts[1])
-            w_enc = float(parts[2])
-            ir_fl, ir_fr, ir_cl, ir_cr = float(parts[3]), float(parts[4]), float(parts[5]), float(parts[6])
-            ax, ay, az = float(parts[7]), float(parts[8]), float(parts[9])
-            gx, gy, gz = float(parts[10]), float(parts[11]), float(parts[12])
-            estop = bool(int(parts[13]))
-            volts = float(parts[14])
-            amps = float(parts[15])
+            if is_v2:
+                if len(parts) < 6:
+                    return
+                v_enc = float(parts[1])
+                w_enc = float(parts[2])
+                volts = float(parts[3])
+                amps = float(parts[4])
+                estop = bool(int(parts[5]))
+                ax = ay = az = gx = gy = gz = float("nan")
+            else:
+                # Legacy TEL packet (old firmware only): keeps odometry working.
+                if len(parts) < 16:
+                    return
+                v_enc = float(parts[1])
+                w_enc = float(parts[2])
+                ax, ay, az = float(parts[7]), float(parts[8]), float(parts[9])
+                gx, gy, gz = float(parts[10]), float(parts[11]), float(parts[12])
+                estop = bool(int(parts[13]))
+                volts = float(parts[14])
+                amps = float(parts[15])
         except ValueError:
             return
 
@@ -449,7 +458,7 @@ class ArduinoHardwareBridgeNode(Node):
             odom.twist.twist.angular.z = w_enc
             self.odom_pub.publish(odom)
 
-        if self.publish_legacy_sensors:
+        if self.publish_legacy_sensors and not is_v2:
             if all(math.isfinite(v) for v in (ax, ay, az, gx, gy, gz)):
                 imu = Imu()
                 imu.header.stamp = stamp
@@ -464,14 +473,13 @@ class ArduinoHardwareBridgeNode(Node):
                 imu.orientation_covariance[0] = -1.0
                 self.imu_pub.publish(imu)
 
-            for ir_key, ir_val in (("fl", ir_fl), ("fr", ir_fr), ("cl", ir_cl), ("cr", ir_cr)):
-                if math.isfinite(ir_val):
-                    self._pub_ir(ir_key, ir_val, stamp)
-
-            if math.isfinite(volts) and math.isfinite(amps):
-                pw = String()
-                pw.data = f'{{"voltage_v":{volts:.2f},"current_a":{amps:.2f},"power_w":{volts*amps:.1f}}}'
-                self.power_pub.publish(pw)
+        # Voltage is real (A4 divider). Current is null until a shunt/INA226 is fitted.
+        if math.isfinite(volts):
+            current = f"{amps:.2f}" if math.isfinite(amps) else "null"
+            power = f"{volts * amps:.1f}" if math.isfinite(amps) else "null"
+            pw = String()
+            pw.data = f'{{"voltage_v":{volts:.2f},"current_a":{current},"power_w":{power}}}'
+            self.power_pub.publish(pw)
 
         es = Bool()
         es.data = estop

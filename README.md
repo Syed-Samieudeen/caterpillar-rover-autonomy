@@ -18,6 +18,47 @@ The launch uses current source files; a `colcon build` is not required for this 
 Only start one simulation at a time. Saved-route replay is now opt-in with
 `--enable-route-memory`; the default replans from the live map, including the return.
 
+## Phone dashboard
+
+Add `--dashboard` to serve the live telemetry gateway while the simulation (or the
+hardware bridge) runs:
+
+```bash
+python3 scripts/start_autonomous_sim.py --dashboard
+```
+
+Then open `http://<rover-ip>:8080/` in a browser, or install the native Android
+app from `android/`. The gateway uses only `rclpy`, OpenCV and the Python standard
+library — no rosbridge, Foxglove or web_video_server:
+
+| Endpoint | Purpose |
+|---|---|
+| `/state.json` | battery, charging estimate, pose, mission, health and six ToF faces |
+| `/map.json` | occupancy grid as base64 PNG plus world metadata |
+| `/camera.mjpg` | multipart MJPEG stream from the camera topic |
+| `/healthz` | liveness probe |
+
+A UDP beacon on port 4210 advertises the rover so the phone app can discover it
+automatically on the phone hotspot. `--dashboard-port`, `--dashboard-no-camera`
+and `--dashboard-no-beacon` tune the launch. The gateway has no authentication:
+run it only on the rover's private hotspot, never on a shared network.
+
+### Android app
+
+The native Kotlin + Compose app lives in `android/`. Build the debug APK with the
+Android SDK 34 and JDK 17 toolchain:
+
+```bash
+cd android
+JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 \
+ANDROID_SDK_ROOT="$HOME/android-sdk" ./gradlew :app:assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+The app scans the hotspot for the beacon, falls back to a manual IP, and shows a
+battery/charging gauge, mission progress, an interactive pan/zoom scanned map,
+the MJPEG camera feed and a system-health strip.
+
 To compare a loaded rover on lower-friction rigid terrain:
 
 ```bash
@@ -69,7 +110,8 @@ quality gates and the full bring-up sequence.
   crater during the return leg), and a crater with strong lifetime support keeps
   its latch for the rest of the mission. False positives still expire, so they
   cannot accumulate into a map-wide lethal blob. Low rocks are still caught by
-  the ToF ring and the sharp IR pair. Parameters: `camera_obstacle_min_height_m`,
+  the ToF ring. Low rocks are still caught by the ToF ring. Parameters:
+  `camera_obstacle_min_height_m`,
   `camera_crater_min_depth_m`, `crater_*`.
 - Camera and ToF evidence are fused in log-odds: stereo authority is scaled by the
   live valid-depth ratio, ToF face evidence by its calibrated weight, and a
@@ -96,7 +138,7 @@ quality gates and the full bring-up sequence.
 
 | Area | Current status |
 |---|---|
-| 1. Physical firmware | Removed fabricated sensor readings; unsupported excavation commands explicitly stop and report an error. Configurable hinge servo support added. IMU, IR, power, conveyor and hopper drivers/wiring still require the actual hardware specifications. |
+| 1. Physical firmware | Removed fabricated sensor readings; unsupported excavation commands explicitly stop and report an error. Configurable hinge servo support added. ToF, IMU, power, conveyor and hopper drivers/wiring still require the actual hardware specifications. |
 | 2. Unknown terrain | Preserved in the costmap; execution and saved-route validation reject it. Only measured terrain and the ground occupied by the rover become observed. |
 | 3. Sensor freshness | Filtered odometry and costmaps retain source timestamps. Controller checks wheel/IMU/depth health and health-message age. |
 | 4. Localization | Planar pose EKF with covariance propagation, slip-dependent process noise, gated pose updates, lateral/yaw VO fusion and published covariance. Relative VO includes anchor covariance; this is not full visual-inertial SLAM. |
@@ -104,7 +146,7 @@ quality gates and the full bring-up sequence.
 | 6. Collision recovery | Current footprint and braking-tail checks cover normal, pivot and recovery commands. |
 | 7. Terrain/vehicle physics | Matched standalone/embedded drive limits; added fixed-payload and friction stress scenarios. Ground remains rigid and wheels remain cylindrical collision proxies; deformation, cage-wheel soil contact and excavation forces are **not implemented**. |
 | 8. Excavation yield | Telemetry names now explicitly say `estimated_*` and report `yield_source`. Removed the minimum fictitious mass credited to empty dumps. Actual delivered mass needs a load measurement/material simulation. |
-| 9. Sensor realism | Explicit camera, gyro, accelerometer and IR-range noise in both SDF models. These are test assumptions, not measured hardware noise; IR is still a ray sensor approximation. |
+| 9. Sensor realism | Explicit camera, gyro, accelerometer and ToF-range noise in both SDF models. These are test assumptions, not measured hardware noise; ToF is still a ray-sensor approximation. |
 | 10. Slope/gap handling | Fitted-plane inclination is retained in traversability. Gap scoring subtracts a depth-error allowance, requires repeated observations, and no longer steers the planner away from its route. Scores are heuristics, not success probabilities. |
 
 The hinge is servo controlled. Configure `HINGE_SERVO_PIN`, `HINGE_RAISED_US` and

@@ -16,16 +16,22 @@ Send `IMU,ax,ay,az,gx,gy,gz` at 50 Hz; this driver is still to be implemented an
 bench-verified. Do not subtract gyro bias twice (the estimator already calibrates
 at rest). Fix the IMU rigidly to the chassis and measure its mounting rotation.
 
-Use five **Pololu VL53L1X carrier #3415** units for front-left, front-right, left,
-right, rear ranging in the controlled arena. These are supplementary sensors;
-nominal maximum range is not guaranteed on dark sand or in sunlight. Keep I2C
-wires short; use a local sensor controller/differential link for long harnesses.
-Use the existing two downward Sharp GP2Y0A21YK0F channels as independent short-range
-edge checks, and two forward Sharp sensors if retaining the present layout.
-Sharp voltage-to-distance curves must be measured; invalid/no-return data must
-not be encoded as measured free space. Downward sensors must see beyond the front
-wheel contact line: stopping distance plus sensing latency must fit within that
-look-ahead distance at the selected speed.
+Use six **Pololu VL53L1X carrier #3415** units arranged as front-left,
+front-right, left, right, rear-left and rear-right. The forward pair is pitched
+about 12° down so a flat floor returns roughly 0.67 m and a crater edge or drop
+reads longer/absent. These are the only range sensors on this build; there are no
+Sharp IR sensors. The VL53L1X nominal maximum range is not guaranteed on dark sand or in
+sunlight, so treat missing or over-range returns as "unknown", never as free space.
+Keep I2C wires short; use a local sensor controller/differential link for long
+harnesses.
+
+No IMU is fitted on this build. The estimator falls back to encoder odometry and
+the firmware emits no `IMU,` packet; keep the LSM6DSOX breakout as a planned
+upgrade, not an assumed input. Until it is fitted, launch the real rover with
+`allow_imu_less:=true` (the `real_rover.launch.py` default), which caps motion at
+0.20 m/s on ToF + encoders. Battery voltage is measured through a divider on
+**A4 only**; there is no current shunt, so current, power and conveyor jam
+detection stay unavailable until one is wired and calibrated.
 
 For stereo, select a **paired global-shutter OV9281 system with a documented shared
 trigger and USB3 host support**. Two independent USB webcams are not synchronized
@@ -49,20 +55,19 @@ capture hardware. Keep `hardware_sync_verified=false` until measured.
 | Rear-left encoder | 18, 29 | A (INT3), B |
 | Rear-right encoder | 19, 37 | A (INT2), B |
 | E-stop monitoring | 30 | Normally closed auxiliary contact to GND; INPUT_PULLUP |
-| IMU SPI | 52, 51, 50, 53 | SCK, SDA/DI, DO, CS on Adafruit breakout |
-| IMU power | regulated 5 V, GND | VIN, GND on breakout |
-| ToF bus | 20, 21 | SDA, SCL on all five carriers |
+| IMU SPI (not fitted) | 52, 51, 50, 53 | Reserved for optional LSM6DSOX breakout |
+| ToF bus | 20, 21 | SDA, SCL on all six carriers |
 | ToF power | regulated 5 V, GND | VIN, GND on carriers |
-| ToF XSHUT | 32, 33, 34, 35, 36 | Front-left, front-right, left, right, rear |
-| Sharp analog outputs | A0, A1, A2, A3 | Front-left, front-right, downward-left, downward-right |
+| ToF XSHUT | 32, 33, 34, 35, 36, 38 | Front-left, front-right, left, right, rear-left, rear-right |
+| Battery sense | A4 | Voltage divider output (no current shunt) |
 | Host communication | USB (19200 baud) | Mega to PC/Mini PC (`COM9` on Windows / `/dev/ttyACM0` on Linux) |
 
 For Pololu XSHUT, drive LOW or release as INPUT with no pull-up; **never drive
-HIGH at 5 V**. At startup hold all five low, release one at a time, and assign
-7-bit addresses 0x30 through 0x34. SDA/SCL are level shifted on the specified
-carrier; XSHUT is not. Verify aggregate bus pull-up resistance before connecting
-five boards. Firmware must emit measured `TOF,fl,fr,l,r,rear` in metres and retain
-per-sensor invalid status. Sensor wiring alone does not implement this protocol.
+HIGH at 5 V**. At startup hold all six low, release one at a time, and assign
+7-bit addresses 0x30 through 0x35. Pin 37 is `ENC_RR_B`, so the sixth XSHUT uses
+pin 38. SDA/SCL are level shifted on the specified carrier; XSHUT is not. Verify
+aggregate bus pull-up resistance before connecting six boards. Firmware emits
+measured `TOF,fl,fr,l,r,rl,rr` in metres and retains per-sensor invalid status.
 Encoder power and signal levels depend on the exact encoder; do not assume they
 match the motor supply voltage. Pins 18/19 are already encoders, not spare UART.
 
@@ -88,13 +93,13 @@ Do not assign power wiring or enable excavation until those parts are specified.
 
 ## Software validation and acceptance
 
-Crater handling now preserves downward-IR latches, avoids clearing ground from
-negative depth rays, aligns depth thresholds, and rejects fitted planes displaced
-more than 5 cm from nominal ground under the rover. This last threshold depends on
-accurate camera height/extrinsics and needs trials on slopes and suspension travel.
-Physical launch disables competition crater exclusion zones, starts at 0.15 m/s,
-and disables saved-route replay. Arena dimensions and localization remain
-competition-specific; this is not general-purpose SLAM.
+Crater handling preserves pitched-front ToF crater latches, avoids clearing ground
+from negative depth rays, aligns depth thresholds, and rejects fitted planes
+displaced more than 5 cm from nominal ground under the rover. This last threshold
+depends on accurate camera height/extrinsics and needs trials on slopes and
+suspension travel. Physical launch disables competition crater exclusion zones,
+starts at 0.15 m/s, and disables saved-route replay. Arena dimensions and
+localization remain competition-specific; this is not general-purpose SLAM.
 
 Firmware ERR messages latch a bridge stop and mission hold until restart. Repair
 the cause before restart; no automatic fault clearing is provided. The hardware

@@ -739,7 +739,7 @@ class MissionStateMachineNode(Node):
                 if not self._fallback_logged:
                     self._fallback_logged = True
                     self.get_logger().warn(
-                        "[PERCEPTION FALLBACK] Cameras uncalibrated/unavailable; launching with 5x ToF + MPU-6050 + Encoders."
+                        "[PERCEPTION FALLBACK] Cameras uncalibrated/unavailable; launching with 6x ToF + Encoders."
                     )
                 self._send_command(rx, ry, 0.0, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
                 self._emit_route_segment("start", out_seg_type, "empty", (tx_exc, ty_exc))

@@ -14,7 +14,11 @@
  *       and disables analogWrite() PWM on M4 Rear Right pins 44 & 45!
  *   - Wheel Encoders (Ch A interrupts: 2, 3, 18, 19; Ch B: 25, 27, 29, 37)
  *   - Physical E-STOP auxiliary monitor: Pin 30 (INPUT_PULLUP)
- *   - I2C ToF bus: SDA=20, SCL=21 (XSHUT: 32..36); SPI IMU: 50..53
+ *   - 6x VL53L1X ToF on I2C SDA=20 / SCL=21
+ *     XSHUT: 32 FL, 33 FR, 34 L, 35 R, 36 RL, 38 RR (37 is ENC_RR_B)
+ *     addresses 0x30..0x35, assigned at boot in XSHUT order
+ *   - Battery pack sense: A4 voltage divider (47k top / 4.7k bottom = /11)
+ *   - No Sharp IR and no IMU on this build (not fitted)
  *
  * Serial Protocols (@ 19200 baud, 350 ms failsafe):
  *   1) Direct Ares/Python teleop:  D,<left>,<right>,<servo_deg>,<conveyor>\n
@@ -26,6 +30,10 @@
  *      - WCMD,<fl>,<fr>,<rl>,<rr>\n
  *      - PWM,<fl>,<fr>,<rl>,<rr>\n  (raised-wheel test only)
  *      - RST\n / ESTOP_CLR\n
+ *   3) Telemetry:
+ *      - ENC,<dt_ms>,<c_fl>,<c_fr>,<c_rl>,<c_rr>,<v_fl>,<v_fr>,<v_rl>,<v_rr>,<estop>\n
+ *      - TEL2,<v>,<w>,<volts>,<amps|nan>,<estop>\n
+ *      - TOF,<fl>,<fr>,<l>,<r>,<rl>,<rr>\n   (metres, nan = invalid)
  *
  * IMPORTANT:
  *   Always verify wheel directions with wheels raised and hardware E-stop ready.
@@ -36,6 +44,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <Wire.h>
+#include <VL53L1X.h>
 
 // ======================== HARDWARE PIN CONFIGURATION ====================
 // 4x Drive Motor BTS7960 Drivers (R_EN + L_EN jumpered to each EN pin)
@@ -97,6 +107,30 @@ const int CONVEYOR_MAX_PWM = 160;    // Safety cap for proportional ROS duty (0.
 // Hopper dump actuator not yet wired in physical harness (0 = disabled, triggers fault if commanded)
 #define HOPPER_DUMP_CONFIGURED 0
 
+// ============================ 6x ToF RING ===============================
+// VL53L1X carriers share I2C (20/21); XSHUT assigns a unique address at boot.
+// Mounting: FL/FR forward pair pitched ~12 deg down (crater/edge look-ahead),
+// L/R side pair, RL/RR rear pair. No Sharp IR on this build.
+#define TOF_COUNT          6
+#define TOF_ENABLED        1
+#define TOF_I2C_CLOCK_HZ   400000UL
+#define TOF_TIMING_BUDGET  20000    // 20 ms per measurement
+#define TOF_PERIOD_MS      100      // continuous inter-measurement period
+
+const uint8_t TOF_XSHUT_PIN[TOF_COUNT] = {32, 33, 34, 35, 36, 38};
+const uint8_t TOF_ADDR[TOF_COUNT]      = {0x30, 0x31, 0x32, 0x33, 0x34, 0x35};
+// Index order used on the wire: fl, fr, l, r, rl, rr
+
+// ========================= BATTERY SENSE (A4) ===========================
+// Pack -> 47k -> A4 -> 4.7k -> GND, with 0.1 uF from A4 to GND.
+// Divider ratio = 11.0; Vin is the Mega 5 V rail (measure it and trim VREF).
+#define BAT_SENSE_PIN      A4
+#define BAT_R_TOP          47000.0f
+#define BAT_R_BOTTOM       4700.0f
+#define BAT_VREF_MV        5000.0f
+#define BAT_ADC_MAX        1023.0f
+#define BAT_CAL_SCALE      1.0f     // trim after comparing against a multimeter
+
 // ======================== CALIBRATION PARAMETERS ========================
 // UNCALIBRATED DEFAULTS (0 = disabled until calibrated on physical rover)
 #define WHEEL_RADIUS_M    0.100f  // 20 cm wheel diameter
@@ -118,7 +152,7 @@ const int CONVEYOR_MAX_PWM = 160;    // Safety cap for proportional ROS duty (0.
 // ======================== CONTROL & SAFETY LIMITS =======================
 #define SERIAL_BAUD       19200
 #define CONTROL_PERIOD_MS 20UL    // 50 Hz motor control loop
-#define TEL_PERIOD_MS     80UL    // 12.5 Hz serial telemetry (safe within 19200 baud)
+#define TEL_PERIOD_MS     100UL   // 10 Hz telemetry (ENC + TEL2 + TOF within 19200 baud)
 #define FAILSAFE_MS       350UL   // Stop drive motors & conveyor if no valid packet for 350 ms
 
 #define MAX_WHEEL_MPS     0.25f   // Firmware hard ceiling for safety during encoder experiments
@@ -163,6 +197,11 @@ unsigned long last_tel_ms = 0;
 
 char rx_buf[128];
 uint8_t rx_len = 0;
+
+// ToF sensor objects and cached measurements (metres; NAN = invalid)
+VL53L1X tofSensors[TOF_COUNT];
+float tof_m[TOF_COUNT];
+bool tof_ok[TOF_COUNT];
 
 // ====================== HARDWARE SERVO ON TIMER3 (PIN 5) ================
 // Uses Timer3 (OC3A = Mega Pin 5) so Timer5 (pins 44, 45, 46 = M4 Rear Right)
@@ -480,6 +519,73 @@ void pollSerial() {
   }
 }
 
+// ============================ ToF RING HELPERS ==========================
+void initToF() {
+  for (int i = 0; i < TOF_COUNT; ++i) {
+    tof_ok[i] = false;
+    tof_m[i] = NAN;
+    pinMode(TOF_XSHUT_PIN[i], OUTPUT);
+    digitalWrite(TOF_XSHUT_PIN[i], LOW);   // hold every carrier in reset
+  }
+  if (!TOF_ENABLED) return;
+
+  delay(30);
+  Wire.begin();
+  Wire.setClock(TOF_I2C_CLOCK_HZ);
+
+  for (int i = 0; i < TOF_COUNT; ++i) {
+    // Release one XSHUT at a time and move it off the default 0x29 address.
+    // Pololu XSHUT is not 5 V tolerant: never drive it HIGH, only release it.
+    pinMode(TOF_XSHUT_PIN[i], INPUT);
+    delay(15);
+    tofSensors[i].setTimeout(150);
+    if (!tofSensors[i].init()) {
+      tof_ok[i] = false;
+      continue;
+    }
+    tofSensors[i].setAddress(TOF_ADDR[i]);
+    tofSensors[i].setDistanceMode(VL53L1X::Long);
+    tofSensors[i].setMeasurementTimingBudget(TOF_TIMING_BUDGET);
+    tofSensors[i].startContinuous(TOF_PERIOD_MS);
+    tof_ok[i] = true;
+  }
+}
+
+void pollToF() {
+  if (!TOF_ENABLED) return;
+  for (int i = 0; i < TOF_COUNT; ++i) {
+    if (!tof_ok[i]) continue;
+    if (tofSensors[i].dataReady()) {
+      uint16_t mm = tofSensors[i].read(false);
+      if (tofSensors[i].timeoutOccurred() || mm == 0) {
+        tof_m[i] = NAN;
+      } else {
+        tof_m[i] = (float)mm / 1000.0f;
+      }
+    }
+  }
+}
+
+void printFloatOrNan(float v, int decimals) {
+  if (isfinite(v)) {
+    Serial.print(v, decimals);
+  } else {
+    Serial.print("nan");
+  }
+}
+
+// ========================= BATTERY SENSE HELPERS ========================
+float readBatteryVolts() {
+  uint32_t acc = 0;
+  for (int i = 0; i < 10; ++i) {
+    acc += (uint32_t)analogRead(BAT_SENSE_PIN);
+  }
+  float raw = (float)acc / 10.0f;
+  float pin_mv = raw * (BAT_VREF_MV / BAT_ADC_MAX);
+  float pack_mv = pin_mv * ((BAT_R_TOP + BAT_R_BOTTOM) / BAT_R_BOTTOM);
+  return (pack_mv * BAT_CAL_SCALE) / 1000.0f;
+}
+
 // =============================== SETUP & LOOP ===========================
 void setup() {
   initServoTimer3();
@@ -502,11 +608,14 @@ void setup() {
   pinMode(ENC_RR_A_PIN, INPUT_PULLUP); pinMode(ENC_RR_B_PIN, INPUT_PULLUP);
 
   pinMode(ESTOP_PIN, INPUT_PULLUP);
+  pinMode(BAT_SENSE_PIN, INPUT);
 
   attachInterrupt(digitalPinToInterrupt(ENC_FL_A_PIN), isrEncFL, RISING);
   attachInterrupt(digitalPinToInterrupt(ENC_FR_A_PIN), isrEncFR, RISING);
   attachInterrupt(digitalPinToInterrupt(ENC_RL_A_PIN), isrEncRL, RISING);
   attachInterrupt(digitalPinToInterrupt(ENC_RR_A_PIN), isrEncRR, RISING);
+
+  initToF();
 
   stopAllMotors();
   last_cmd_ms = millis();
@@ -516,6 +625,7 @@ void setup() {
 
 void loop() {
   pollSerial();
+  pollToF();
 
   const unsigned long now_ms = millis();
   if (readPhysicalEstop()) {
@@ -598,11 +708,21 @@ void loop() {
     float v_enc = 0.5f * (v_left + v_right);
     float w_enc = (TRACK_WIDTH_M > 0.0f) ? ((v_right - v_left) / TRACK_WIDTH_M) : 0.0f;
 
-    Serial.print("TEL,");
+    // TEL2,<v>,<w>,<pack_volts>,<amps|nan>,<estop>
+    // No current shunt is fitted, so amps stays nan and is never fabricated.
+    Serial.print("TEL2,");
     Serial.print(v_enc, 4); Serial.print(",");
     Serial.print(w_enc, 4); Serial.print(",");
-    // Unsupported sensors remain nan, never fabricated healthy measurements.
-    Serial.print("nan,nan,nan,nan,nan,nan,nan,nan,nan,nan,");
-    Serial.print(estop_i); Serial.println(",nan,nan");
+    Serial.print(readBatteryVolts(), 3); Serial.print(",");
+    Serial.print("nan,");
+    Serial.println(estop_i);
+
+    // TOF,<fl>,<fr>,<l>,<r>,<rl>,<rr>  (metres; nan = invalid)
+    Serial.print("TOF,");
+    for (int i = 0; i < TOF_COUNT; ++i) {
+      printFloatOrNan(tof_m[i], 3);
+      if (i < TOF_COUNT - 1) Serial.print(",");
+    }
+    Serial.println();
   }
 }

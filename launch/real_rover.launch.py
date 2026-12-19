@@ -41,6 +41,7 @@ def generate_launch_description():
     initial_world_y = LaunchConfiguration("initial_world_y")
     initial_world_yaw = LaunchConfiguration("initial_world_yaw")
     enable_rtabmap = LaunchConfiguration("enable_rtabmap")
+    allow_imu_less = LaunchConfiguration("allow_imu_less")
 
     robot_description = ParameterValue(
         Command(["xacro ", xacro_file, " rover_name:=caterpillar_rover"]),
@@ -75,6 +76,9 @@ def generate_launch_description():
         DeclareLaunchArgument("initial_world_y", default_value="3.25"),
         DeclareLaunchArgument("initial_world_yaw", default_value="0.0"),
         DeclareLaunchArgument("enable_rtabmap", default_value="false"),
+        # This build has no IMU fitted. Allow ToF + encoder degraded motion at
+        # <=0.20 m/s; a fitted-but-stale IMU still forces zero twist.
+        DeclareLaunchArgument("allow_imu_less", default_value="true"),
 
         # Prevent OpenBLAS / OpenCV thread oversubscription across multi-process ROS 2 nodes on Intel i3
         SetEnvironmentVariable(name="OMP_NUM_THREADS", value="1"),
@@ -177,6 +181,7 @@ def generate_launch_description():
                 "spawn_world_x": initial_world_x,
                 "spawn_world_y": initial_world_y,
                 "enable_route_memory": enable_route_memory,
+                "allow_imu_less": allow_imu_less,
             }],
         ),
         Node(

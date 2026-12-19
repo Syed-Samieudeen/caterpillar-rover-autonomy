@@ -261,7 +261,7 @@
     <!-- Fixed Deterministic High-Detail Boulders in Obstacle Zone (PBR Albedo + Normal + Roughness) -->
     <model name="obstacle_boulder_1">
       <static>true</static>
-      <pose>2.75 4.05 0.295 0 0 0.4</pose>
+      <pose>2.65 4.10 0.295 0 0 0.4</pose>
       <link name="link">
         <collision name="collision"><geometry><mesh><uri>../models/caterpillar_arena/meshes/rock_1.stl</uri></mesh></geometry></collision>
         <visual name="visual">
@@ -276,7 +276,7 @@
 
     <model name="obstacle_boulder_2">
       <static>true</static>
-      <pose>2.65 1.85 0.295 0 0 1.1</pose>
+      <pose>2.75 1.85 0.295 0 0 1.1</pose>
       <link name="link">
         <collision name="collision"><geometry><mesh><uri>../models/caterpillar_arena/meshes/rock_2.stl</uri></mesh></geometry></collision>
         <visual name="visual">
@@ -291,7 +291,7 @@
 
     <model name="obstacle_boulder_3">
       <static>true</static>
-      <pose>3.45 0.85 0.295 0 0 2.3</pose>
+      <pose>5.15 4.15 0.295 0 0 2.3</pose>
       <link name="link">
         <collision name="collision"><geometry><mesh><uri>../models/caterpillar_arena/meshes/rock_3.stl</uri></mesh></geometry></collision>
         <visual name="visual">
@@ -306,7 +306,7 @@
 
     <model name="obstacle_boulder_4">
       <static>true</static>
-      <pose>5.10 1.65 0.295 0 0 0.8</pose>
+      <pose>5.60 0.85 0.295 0 0 0.8</pose>
       <link name="link">
         <collision name="collision"><geometry><mesh><uri>../models/caterpillar_arena/meshes/rock_4.stl</uri></mesh></geometry></collision>
         <visual name="visual">
@@ -321,7 +321,7 @@
 
     <model name="obstacle_boulder_5">
       <static>true</static>
-      <pose>5.45 4.25 0.295 0 0 1.9</pose>
+      <pose>6.75 4.05 0.295 0 0 1.9</pose>
       <link name="link">
         <collision name="collision"><geometry><mesh><uri>../models/caterpillar_arena/meshes/rock_5.stl</uri></mesh></geometry></collision>
         <visual name="visual">
@@ -336,7 +336,7 @@
 
     <model name="obstacle_boulder_6">
       <static>true</static>
-      <pose>6.55 2.70 0.295 0 0 2.7</pose>
+      <pose>6.85 1.35 0.295 0 0 2.7</pose>
       <link name="link">
         <collision name="collision"><geometry><mesh><uri>../models/caterpillar_arena/meshes/rock_6.stl</uri></mesh></geometry></collision>
         <visual name="visual">
@@ -668,40 +668,11 @@
             <always_on>1</always_on><visualize>false</visualize>
           </sensor>
     
-          <!-- 4x Sharp GP2Y0A21YK0F IR Distance Sensors (0.10m - 0.80m) -->
-          <visual name="sharp_fl_vis"><pose>0.312 0.175 0.130 0 0 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-          <sensor name="sharp_ir_fl" type="gpu_lidar">
-            <pose>0.320 0.175 0.130 0 0.05 0</pose><topic>sharp_ir/front_left</topic><update_rate>25</update_rate>
-            <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-            <always_on>1</always_on><visualize>false</visualize>
-          </sensor>
-    
-          <visual name="sharp_fr_vis"><pose>0.312 -0.175 0.130 0 0 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-          <sensor name="sharp_ir_fr" type="gpu_lidar">
-            <pose>0.320 -0.175 0.130 0 0.05 0</pose><topic>sharp_ir/front_right</topic><update_rate>25</update_rate>
-            <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-            <always_on>1</always_on><visualize>false</visualize>
-          </sensor>
-    
-          <visual name="sharp_cl_vis"><pose>0.312 0.135 0.115 0 0.55 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-          <sensor name="sharp_ir_crater_l" type="gpu_lidar">
-            <pose>0.320 0.135 0.115 0 0.55 0</pose><topic>sharp_ir/crater_left</topic><update_rate>25</update_rate>
-            <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-            <always_on>1</always_on><visualize>false</visualize>
-          </sensor>
-    
-          <visual name="sharp_cr_vis"><pose>0.312 -0.135 0.115 0 0.55 0</pose><geometry><box><size>0.015 0.030 0.014</size></box></geometry><material><ambient>0.1 0.1 0.1 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-          <sensor name="sharp_ir_crater_r" type="gpu_lidar">
-            <pose>0.320 -0.135 0.115 0 0.55 0</pose><topic>sharp_ir/crater_right</topic><update_rate>25</update_rate>
-            <lidar><scan><horizontal><samples>3</samples><resolution>1</resolution><min_angle>-0.03</min_angle><max_angle>0.03</max_angle></horizontal></scan><range><min>0.10</min><max>0.80</max><resolution>0.01</resolution></range><noise><type>gaussian</type><mean>0</mean><stddev>0.008</stddev></noise></lidar>
-            <always_on>1</always_on><visualize>false</visualize>
-          </sensor>
-    
-          <!-- 5x Laser ToF Ranging Sensors recessed inside transparent-sheet electronics bay (14cm ground clearance) -->
-          <!-- 2x Front TOF400C VL53L1X (4.0m range, 27 deg FoV, i3-tuned 15Hz) -->
-          <visual name="tof_fl_vis"><pose>0.282 0.158 0.140 0 0 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
+          <!-- 6x VL53L1X ToF ring. Forward pair pitched 12 deg down; no Sharp IR. -->
+
+          <visual name="tof_fl_vis"><pose>0.282 0.158 0.140 0 0.2094 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
           <sensor name="tof_front_left" type="gpu_lidar">
-            <pose>0.288 0.158 0.140 0 0 0</pose>
+            <pose>0.288 0.158 0.140 0 0.2094 0</pose>
             <topic>tof/front_left</topic>
             <update_rate>15</update_rate>
             <ignition_frame_id>tof_fl_link</ignition_frame_id>
@@ -713,9 +684,9 @@
             <always_on>1</always_on><visualize>false</visualize>
           </sensor>
 
-          <visual name="tof_fr_vis"><pose>0.282 -0.158 0.140 0 0 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
+          <visual name="tof_fr_vis"><pose>0.282 -0.158 0.140 0 0.2094 0</pose><geometry><box><size>0.010 0.022 0.014</size></box></geometry><material><ambient>0.05 0.08 0.16 1</ambient><diffuse>0.10 0.16 0.30 1</diffuse></material></visual>
           <sensor name="tof_front_right" type="gpu_lidar">
-            <pose>0.288 -0.158 0.140 0 0 0</pose>
+            <pose>0.288 -0.158 0.140 0 0.2094 0</pose>
             <topic>tof/front_right</topic>
             <update_rate>15</update_rate>
             <ignition_frame_id>tof_fr_link</ignition_frame_id>
@@ -756,13 +727,27 @@
             <always_on>1</always_on><visualize>false</visualize>
           </sensor>
 
-          <!-- 1x Rear VL53L0X (2.0m range, 25 deg FoV, recessed inside bay, clears hopper z>=0.140) -->
-          <visual name="tof_rear_vis"><pose>-0.282 0.000 0.134 0 0 0</pose><geometry><box><size>0.010 0.020 0.012</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
-          <sensor name="tof_rear" type="gpu_lidar">
-            <pose>-0.288 0.000 0.134 0 0 3.14159</pose>
-            <topic>tof/rear</topic>
+          <!-- 2x Rear VL53L1X (2.0m range, 25 deg FoV, clears hopper z>=0.134) -->
+          <visual name="tof_rl_vis"><pose>-0.282 0.158 0.134 0 0 0</pose><geometry><box><size>0.010 0.020 0.012</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
+          <sensor name="tof_rear_left" type="gpu_lidar">
+            <pose>-0.288 0.158 0.134 0 0 3.14159</pose>
+            <topic>tof/rear_left</topic>
             <update_rate>15</update_rate>
-            <ignition_frame_id>tof_rear_link</ignition_frame_id>
+            <ignition_frame_id>tof_rl_link</ignition_frame_id>
+            <lidar>
+              <scan><horizontal><samples>7</samples><resolution>1</resolution><min_angle>-0.218</min_angle><max_angle>0.218</max_angle></horizontal></scan>
+              <range><min>0.03</min><max>2.00</max><resolution>0.005</resolution></range>
+              <noise><type>gaussian</type><mean>0</mean><stddev>0.010</stddev></noise>
+            </lidar>
+            <always_on>1</always_on><visualize>false</visualize>
+          </sensor>
+
+          <visual name="tof_rr_vis"><pose>-0.282 -0.158 0.134 0 0 0</pose><geometry><box><size>0.010 0.020 0.012</size></box></geometry><material><ambient>0.28 0.08 0.32 1</ambient><diffuse>0.42 0.14 0.50 1</diffuse></material></visual>
+          <sensor name="tof_rear_right" type="gpu_lidar">
+            <pose>-0.288 -0.158 0.134 0 0 3.14159</pose>
+            <topic>tof/rear_right</topic>
+            <update_rate>15</update_rate>
+            <ignition_frame_id>tof_rr_link</ignition_frame_id>
             <lidar>
               <scan><horizontal><samples>7</samples><resolution>1</resolution><min_angle>-0.218</min_angle><max_angle>0.218</max_angle></horizontal></scan>
               <range><min>0.03</min><max>2.00</max><resolution>0.005</resolution></range>

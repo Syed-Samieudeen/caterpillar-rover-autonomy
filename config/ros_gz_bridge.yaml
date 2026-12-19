@@ -66,30 +66,6 @@
   gz_type_name: "ignition.msgs.CameraInfo"
   direction: GZ_TO_ROS
 
-- ros_topic_name: "sharp_ir/front_left"
-  gz_topic_name: "sharp_ir/front_left"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "ignition.msgs.LaserScan"
-  direction: GZ_TO_ROS
-
-- ros_topic_name: "sharp_ir/front_right"
-  gz_topic_name: "sharp_ir/front_right"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "ignition.msgs.LaserScan"
-  direction: GZ_TO_ROS
-
-- ros_topic_name: "sharp_ir/crater_left"
-  gz_topic_name: "sharp_ir/crater_left"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "ignition.msgs.LaserScan"
-  direction: GZ_TO_ROS
-
-- ros_topic_name: "sharp_ir/crater_right"
-  gz_topic_name: "sharp_ir/crater_right"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "ignition.msgs.LaserScan"
-  direction: GZ_TO_ROS
-
 - ros_topic_name: "tof/front_left"
   gz_topic_name: "tof/front_left"
   ros_type_name: "sensor_msgs/msg/LaserScan"
@@ -114,8 +90,14 @@
   gz_type_name: "ignition.msgs.LaserScan"
   direction: GZ_TO_ROS
 
-- ros_topic_name: "tof/rear"
-  gz_topic_name: "tof/rear"
+- ros_topic_name: "tof/rear_left"
+  gz_topic_name: "tof/rear_left"
+  ros_type_name: "sensor_msgs/msg/LaserScan"
+  gz_type_name: "ignition.msgs.LaserScan"
+  direction: GZ_TO_ROS
+
+- ros_topic_name: "tof/rear_right"
+  gz_topic_name: "tof/rear_right"
   ros_type_name: "sensor_msgs/msg/LaserScan"
   gz_type_name: "ignition.msgs.LaserScan"
   direction: GZ_TO_ROS

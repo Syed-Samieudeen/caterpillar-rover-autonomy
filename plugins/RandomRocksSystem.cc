@@ -103,9 +103,9 @@ private:
     std::mt19937_64 rng(rd() ^ now);
 
     const std::vector<Crater> craters = {
-        {4.00, 4.25, 0.25, 0.14, 0.028},
-        {3.90, 2.40, 0.24, 0.12, 0.024},
-        {5.95, 3.45, 0.22, 0.10, 0.020},
+        {3.85, 3.70, 0.24, 0.13, 0.024},
+        {4.35, 1.45, 0.23, 0.12, 0.022},
+        {6.10, 2.75, 0.22, 0.11, 0.020},
     };
 
     std::vector<std::pair<double, double>> placed;
@@ -118,40 +118,48 @@ private:
     {
       std::uniform_real_distribution<double> distX(xMin, xMax);
       std::uniform_real_distribution<double> distY(yMin, yMax);
+      double bestX = 0.5 * (xMin + xMax);
+      double bestY = 0.5 * (yMin + yMax);
+      double bestClear = -1.0;
 
-      for (int attempt = 0; attempt < 500; ++attempt)
+      for (int attempt = 0; attempt < 600; ++attempt)
       {
         const double x = distX(rng);
         const double y = distY(rng);
 
+        double minClr = 1e9;
         bool ok = true;
         for (const auto & c : craters)
         {
-          if (std::hypot(x - c.x, y - c.y) < c.radius + minCraterClearance)
+          const double d = std::hypot(x - c.x, y - c.y);
+          minClr = std::min(minClr, d - c.radius);
+          if (d < c.radius + minCraterClearance)
           {
             ok = false;
-            break;
           }
-        }
-        if (!ok)
-        {
-          continue;
         }
 
         for (const auto & p : placed)
         {
-          if (std::hypot(x - p.first, y - p.second) < minRockSpacing)
+          const double d = std::hypot(x - p.first, y - p.second);
+          minClr = std::min(minClr, d);
+          if (d < minRockSpacing)
           {
             ok = false;
-            break;
           }
         }
         if (ok)
         {
           return {x, y};
         }
+        if (minClr > bestClear)
+        {
+          bestClear = minClr;
+          bestX = x;
+          bestY = y;
+        }
       }
-      return {0.5 * (xMin + xMax), 0.5 * (yMin + yMax)};
+      return {bestX, bestY};
     };
 
     std::uniform_real_distribution<double> distYaw(0.0, 2.0 * M_PI);
@@ -186,11 +194,11 @@ private:
       }
     };
 
-    // Obstacle Zone: X in [2.35, 7.15], Y in [0.40, 4.60], min 1.15m spacing for slalom clearance
-    applyRandomPoses(obstacleRocks, 2.35, 7.15, 0.40, 4.60, 1.15, 0.48);
+    // Obstacle Zone: keep >=0.85m clear of walls, >=1.45m between rocks, >=1.10m clear of craters
+    applyRandomPoses(obstacleRocks, 2.60, 7.00, 0.85, 4.15, 1.45, 1.10);
 
-    // Excavation Zone: X in [7.80, 8.65], Y in [0.40, 4.60]
-    applyRandomPoses(excavationRocks, 7.80, 8.65, 0.40, 4.60, 0.90, 0.42);
+    // Excavation Zone: X in [7.80, 8.65], Y in [0.55, 4.45]
+    applyRandomPoses(excavationRocks, 7.80, 8.65, 0.55, 4.45, 1.10, 0.50);
 
     this->randomized = true;
   }

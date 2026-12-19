@@ -26,6 +26,7 @@ install(
     scripts/mission_ai_supervisor.py
     scripts/ov9281_stereo_driver.py
     scripts/arduino_hardware_bridge.py
+    scripts/mobile_dashboard.py
     scripts/encoder_odometry_node.py
     scripts/skid_steer_controller.py
     scripts/return_to_start_planner.py

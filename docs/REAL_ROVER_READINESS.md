@@ -8,25 +8,28 @@ to drive the physical rover safely. Every item below has an acceptance test.
 
 ## Bottom line
 
-The autonomy stack is **topic-compatible** with real hardware, but the real rover
-**would not move today**. Three hard blockers, in order of severity:
+The autonomy stack is **topic-compatible** with real hardware. This build has no
+IMU, no camera, and no dump actuator, so it runs a **ToF + encoder degraded mode** at
+a capped crawl speed. Remaining work before autonomous field trials:
 
 | # | Blocker | Why it stops the rover | Evidence |
 |---|---|---|---|
-| **B1** | **No IMU is ever published** | Planner requires `imu_age_s < 0.4`; sensor health false → `cmd_vel` forced to zero | `theta_star_adaptive_dwa_planner.py:246,251,1186` |
-| **B2** | **Stereo calibration is a placeholder** | Driver raises; no rectified images → no depth → no costmap → watchdog hold | `config/ov9281_stereo_calib.yaml:8` (`is_calibrated: false`), `ov9281_stereo_driver.py:64` |
-| **B3** | **Hardware sync unverified** | Driver raises before opening cameras | `real_rover.launch.py` `hardware_sync_verified=false`, `ov9281_stereo_driver.py:55` |
+| **B1** | **No IMU is fitted** | Planner normally requires `imu_age_s < 0.4`. `allow_imu_less:=true` (default in `real_rover.launch.py`) allows a never-seen IMU on ToF + encoders at ≤0.20 m/s; a fitted-but-stale IMU still forces zero twist | `theta_star_adaptive_dwa_planner.py:271-285,779` |
+| **B2** | **No camera fitted / stereo calibration is a placeholder** | Camera driver is only needed once hardware arrives; today the mapper runs on 6× ToF | `config/ov9281_stereo_calib.yaml:8` (`is_calibrated: false`) |
+| **B3** | **Hardware sync unverified** | Only matters once the stereo pair is fitted | `real_rover.launch.py` `hardware_sync_verified=false` |
+| **B4** | **No dump actuator / excavation IO unconfigured** | Mission runs no-dump; dig phases report instead of faking success | `arduino_mega_skid_steer.ino` `ERR,EXCAVATION_IO_UNCONFIGURED` |
 
-B1 is the one that is easy to miss: firmware (`firmware/arduino_mega_skid_steer/arduino_mega_skid_steer.ino:465-470`)
-prints `TEL,...,` with **literal `nan` in every IR/IMU/power field**, and the bridge
-correctly refuses to publish non-finite sensors (`arduino_hardware_bridge.py:387-389`).
-So `imu` never appears on the topic graph, and the planner's watchdog holds zero twist
-by design. The rover will sit still and look "stuck" even with perfect cameras.
+B1 detail: firmware no longer prints `TEL,...,` with `nan` in every field; it emits
+`TEL2` with battery volts from A4 and a `TOF` packet for the six faces
+(`firmware/arduino_mega_skid_steer/arduino_mega_skid_steer.ino`). With no IMU ever
+published, the planner logs `No IMU detected; running ToF+encoder degraded mode at
+<=0.20 m/s` and caps every speed command. **Do not raise that cap** until an IMU is
+fitted and its gyro bias is bench-calibrated.
 
 There is also a **mission-phase behavior** to be aware of: `conveyor`/`hopper` commands
-on unconfigured firmware return `ERR,EXCAVATION_IO_UNCONFIGURED`
-(`arduino_mega_skid_steer.ino:261,269`), so the dig/dump phases will stop and report
-rather than fake success. That is intentional; do not "fix" it by stubbing values.
+on unconfigured firmware return `ERR,EXCAVATION_IO_UNCONFIGURED`, so the dig/dump
+phases will stop and report rather than fake success. That is intentional; do not
+"fix" it by stubbing values. Run the mission with dumping disabled.
 
 ---
 
@@ -38,19 +41,19 @@ Consumers: all 6 nodes. "Real status" is today's hardware.
 |---|---|---|---|
 | `ov9281_left/right/image_raw` | Gazebo camera | `ov9281_stereo_driver.py` | ⚠️ blocked by B2/B3 |
 | `ov9281_left/right/camera_info` | Gazebo camera | same driver | ⚠️ template values |
-| `imu` | Gazebo IMU plugin | Arduino `TEL` fields 7-12 | ❌ **`nan` → not published (B1)** |
+| `imu` | Gazebo IMU plugin | not fitted on this build | ⚠️ absent by design; `allow_imu_less:=true` permits ≤0.20 m/s |
 | `odom` | Gazebo DiffDrive | Arduino `ENC` integration | ✅ |
-| `sharp_ir/{front,crater}_{left,right}` | ray sensor | Arduino `TEL` fields 3-6 | ❌ `nan` |
-| `tof/{front_left,front_right,left,right,rear}` | ray sensor | Arduino `TOF,` packet | ❌ **firmware never emits `TOF,`** |
-| `power/telemetry` | not bridged | Arduino `TEL` 14-15 | ❌ `nan` |
+| `tof/{front_left,front_right,left,right,rear_left,rear_right}` | ray sensor | Arduino `TOF,` packet | ✅ firmware emits it |
+| `power/telemetry` | not bridged | Arduino `TEL2` volts (A4 divider) | ⚠️ voltage only, no shunt |
 | `safety/estop` | not bridged (sim has none) | Arduino `ENC`/`TEL` flag | ✅ |
 | `cmd_vel` | DiffDrive | Arduino `CMD` packet | ✅ |
 | `conveyor/pos_cmd`, `actuator/*` | Gazebo joint controller | Arduino bridge | ❌ hardware unconfigured |
 | `stereo/*`, `odometry/filtered`, `stereo/costmap` | ROS nodes | same ROS nodes | ⚠️ needs B2 |
 
-Note: the planner only needs `odom + imu + (stereo OR tof)`, so ToF is optional for
-basic motion — but B1 (IMU) is mandatory, and the mapper's tilt rejection degrades
-without it (`obstacle_gap_mapper.py:144,250`).
+Note: the planner only needs `odom + (stereo OR tof)`; with no IMU fitted the
+estimator runs encoder odometry plus the six ToF faces at a 0.20 m/s cap. The
+mapper's tilt rejection degrades without an IMU (`obstacle_gap_mapper.py`), so
+keep speeds low and expect weaker crater rejection on slopes until an IMU is added.
 
 ---
 
@@ -71,7 +74,7 @@ ros2 pkg prefix rover_sim
 ros2 pkg executables rover_sim
 ```
 
-Acceptance: 24 executables listed (matches `CMakeLists.txt`); `ros2 run rover_sim state_estimator.py --ros-args -p use_sim_time:=false` starts without import errors.
+Acceptance: 28 executables listed (matches `CMakeLists.txt`); `ros2 run rover_sim state_estimator.py --ros-args -p use_sim_time:=false` starts without import errors.
 
 ---
 
@@ -115,9 +118,14 @@ Acceptance: 0.5 m straight line returns within ~5 cm without drifting off headin
 
 ---
 
-## Phase 2 — IMU (B1, the hard blocker)
+## Phase 2 — IMU (B1, recommended before field trials)
 
-Firmware currently emits only `TEL` and `ENC`. The bridge expects a separate packet:
+The firmware intentionally has no IMU fitted on this build. Until one is added, run
+with `allow_imu_less:=true` (the default in `real_rover.launch.py`): the planner accepts
+a **never-seen** `/imu` and caps motion at 0.20 m/s on ToF + encoders. A fitted IMU that
+goes stale is still a hard stop, so you cannot silently lose heading mid-run.
+
+To add the IMU, the bridge expects a separate packet:
 
 ```
 IMU,<ax>,<ay>,<az>,<gx>,<gy>,<gz>\n
@@ -131,8 +139,8 @@ Work:
 2. **Bench-calibrate gyro bias** at rest and subtract it; publish raw accel and
    bias-corrected gyro (the bridge sets `orientation_covariance[0] = -1` and expects
    the EKF to fuse it).
-3. Until the IMU exists, you can smoke-test the rest of the graph by replaying a
-   rosbag of `/imu`, but do **not** enable autonomous motion with a fake IMU.
+3. Once `/imu` is live, set `allow_imu_less:=false` so the watchdog is back to full
+   strength, and re-run the acceptance below.
 
 Acceptance:
 
@@ -197,16 +205,17 @@ reported ground/plane distance is within ±2 cm at the image centre.
 
 ---
 
-## Phase 4 — ToF / IR / power (not blocking, but tracked)
+## Phase 4 — ToF / power (not blocking, but tracked)
 
-- Emit `TOF,<fl>,<fr>,<l>,<r>,<rear>\n` (metres; bridge expects 5 values,
-  `arduino_hardware_bridge.py:319-330`) to enable the 5× ToF fusion path and the
-  Camera+ToF consensus in the mapper.
-- Fill `TEL` fields 3-6 with real Sharp IR distances (metres) and 14-15 with
-  measured bus voltage/current; the bridge publishes them only when finite.
-- Keep `TEL` fields `nan` until the sensors are actually wired — that is the safe
+- Firmware emits `TOF,<fl>,<fr>,<l>,<r>,<rl>,<rr>\n` (metres; `nan` for an
+  invalid face) and `TEL2,<v>,<w>,<volts>,<amps|nan>,<estop>`. The bridge parses
+  both and publishes the six `tof/*` topics plus a combined `tof/rear`.
+- Battery voltage comes from the A4 divider only. There is no current shunt, so
+  `current_a`/`power_w` stay `null` and conveyor jam detection is unavailable
+  until one is wired and calibrated.
+- Keep IMU fields `nan` until an IMU is actually fitted — that is the safe
   default and the bridge honours it.
-- Calibrate the ToF faces, wheel odometry and IMU bias with the companion tool
+- Calibrate the ToF faces and wheel odometry with the companion tool
   (it writes `config/sensor_calibration.yaml`, consumed by the mapper and the
   state estimator):
 
@@ -216,7 +225,7 @@ ros2 run rover_sim sensor_calibration_tool.py tof --prompt \
     --distances 0.30,0.60,1.00,1.50
 # Odometry scale from a tape-measured straight line
 ros2 run rover_sim sensor_calibration_tool.py odom --distance 3.00
-# Stationary gyro/accel bias
+# Optional: stationary gyro/accel bias once an IMU is fitted
 ros2 run rover_sim sensor_calibration_tool.py imu --window 20
 ```
 
@@ -340,6 +349,7 @@ that "no actual speed improvement has been measured in Gazebo" still applies.
 | `left/right_cam_dev` | n/a | `/dev/video0`,`/dev/video2` | confirm with `v4l2-ctl --list-devices` |
 | `serial_port` | n/a | `/dev/ttyACM0` | add udev rule for stable naming |
 | `hardware_sync_verified` | n/a | false (declared, blocking) | B3 |
+| `allow_imu_less` | not used | true | ToF+encoder ≤0.20 m/s; set false once an IMU is fitted |
 | `use_wls_filter` | not passed | passed to depth node | i3 may not sustain WLS |
 | `berm_rel_x/y`, `deadline_sec`, `dig_duration_sec`, `max_cycles` | bridged | same defaults | tune per arena |
 | `scan_for_aruco_lock` | false | true | real needs ArUco lock |
@@ -355,7 +365,7 @@ that "no actual speed improvement has been measured in Gazebo" still applies.
 All of the following true at once:
 
 - [ ] `ENCODER_CPR_*` non-zero and `straight_line` / `turn_90` calibrated
-- [ ] `/imu` ≥ 20 Hz, finite, gyro-bias corrected (B1)
+- [ ] `/imu` ≥ 20 Hz, finite, gyro-bias corrected (B1; optional for speed-capped ToF-only trials)
 - [ ] `is_calibrated: true` with measured baseline/intrinsics (B2)
 - [ ] sync verified, or bench-only with the override (B3)
 - [ ] unplug IMU/camera/serial → `cmd_vel` → 0 within the documented timeout

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Algorithm 3: Probabilistic 2.5D Log-Odds Elevation Mapper, Sharp IR Fusion & ESDF
+Algorithm 3: Probabilistic 2.5D Log-Odds Elevation Mapper, 6× ToF Fusion & ESDF
 File: obstacle_gap_mapper.py
 
 Upgrades for Real-World Rover + Intel i3 Mini PC:
@@ -8,8 +8,9 @@ Upgrades for Real-World Rover + Intel i3 Mini PC:
      `ground_truth/odom`, falling back to `odom` only if filtered state isn't running.
   2. Log-Odds Probabilistic Occupancy + EMA-Smoothed Elevation Grid (replaces permanent
      sticky min/max latches so transient stereo outliers decay cleanly).
-  3. Fuses 4x Sharp GP2Y0A21YK0F IR Sensors (`front_left`, `front_right`, `crater_left`,
-     `crater_right`) with IMU pitch compensation into the same world grid!
+  3. Fuses 6x VL53L1X ToF faces (`front_left`, `front_right`, `left`, `right`,
+     `rear_left`, `rear_right`) with optional IMU pitch compensation into the same
+     world grid (the forward pair is pitched 12° down for crater detection).
   4. C++ `cv2.connectedComponentsWithStats` clustering (< 0.1 ms, 100x faster than Python
      BFS) + C++ `cv2.distanceTransform` ESDF clearance costs (`0..80`) in OccupancyGrid.
   5. Extracts ALL valid inter-rock AND rock-to-corridor-wall gaps with stable spatial IDs.
@@ -71,28 +72,28 @@ class ObstacleGapMapperNode(Node):
 
         self.declare_parameter("spawn_world_x", 1.00)
         self.declare_parameter("spawn_world_y", 3.25)
-        self.declare_parameter("max_scan_range_m", 4.50)
+        self.declare_parameter("max_scan_range_m", 2.60)
         self.declare_parameter("clear_free_space", True)
         self.declare_parameter("enforce_arena_bounds", True)
         # Inflation is minimum rover-center clearance from an occupied cell. Keep a
         # clear safety bubble so the rover never brushes a rock even when the path
         # is greedy; the soft ESDF cost below pushes it toward the corridor centre.
-        self.declare_parameter("rock_inflation_m", 0.50)
-        self.declare_parameter("crater_inflation_m", 0.58)
+        self.declare_parameter("rock_inflation_m", 0.37)
+        self.declare_parameter("crater_inflation_m", 0.42)
         # Extra repulsion ring beyond the hard crater inflation. Anything still
         # unobserved inside this ring is published as lethal so a crater cannot be
         # approached from its far, unseen side.
-        self.declare_parameter("crater_danger_m", 0.95)
+        self.declare_parameter("crater_danger_m", 0.45)
         self.crater_danger_m = float(self.get_parameter("crater_danger_m").value)
         self.declare_parameter("wall_margin_m", 0.38)
         # Stereo depth noise & tiny pebbles (<12cm) are ignored; real boulders are 22-30cm tall
         # and >=26cm wide (ToF still catches any >14cm tall rock reliably).
-        self.declare_parameter("camera_obstacle_min_height_m", 0.12)
+        self.declare_parameter("camera_obstacle_min_height_m", 0.13)
         self.declare_parameter("rock_min_cells", 10)
         self.declare_parameter("rock_min_extent_m", 0.18)
         # Likewise a crater must be clearly deeper and wider than sand ripples
         # (real craters are 44-50 cm across, 10-14 cm deep).
-        self.declare_parameter("camera_crater_min_depth_m", 0.050)
+        self.declare_parameter("camera_crater_min_depth_m", 0.082)
         self.camera_obs_h = float(self.get_parameter("camera_obstacle_min_height_m").value)
         self.rock_min_cells = int(self.get_parameter("rock_min_cells").value)
         self.rock_min_extent_m = float(self.get_parameter("rock_min_extent_m").value)
@@ -104,9 +105,9 @@ class ObstacleGapMapperNode(Node):
         self.declare_parameter("crater_max_extent_m", 0.90)
         self.declare_parameter("crater_max_aspect", 2.50)
         self.declare_parameter("crater_min_fill", 0.30)
-        self.declare_parameter("crater_latch_ttl_s", 120.0)
+        self.declare_parameter("crater_latch_ttl_s", 25.0)
         self.declare_parameter("crater_persist_hits", 30)
-        self.declare_parameter("crater_hits_min", 5)
+        self.declare_parameter("crater_hits_min", 6)
         self.declare_parameter("crater_support_min", 6)
         self.declare_parameter("enable_slam_fusion", True)
         self.declare_parameter("slam_grid_topic", "grid_prob_map")
@@ -183,15 +184,15 @@ class ObstacleGapMapperNode(Node):
         self.create_subscription(Imu, "imu", self._on_imu, 20)
         self.create_subscription(PointCloud2, "stereo/depth_points", self._on_cloud, 5)
         self.create_subscription(String, "stereo/status", self._on_stereo_status, 5)
-        self.create_subscription(LaserScan, "sharp_ir/front_left", lambda m: self._on_sharp_front(m, +0.175), 5)
-        self.create_subscription(LaserScan, "sharp_ir/front_right", lambda m: self._on_sharp_front(m, -0.175), 5)
-        self.create_subscription(LaserScan, "sharp_ir/crater_left", lambda m: self._on_sharp_crater(m, +0.135), 5)
-        self.create_subscription(LaserScan, "sharp_ir/crater_right", lambda m: self._on_sharp_crater(m, -0.135), 5)
-        self.create_subscription(LaserScan, "tof/front_left", lambda m: self._on_tof(m, 0.288, +0.158, 0.140, 0.0, 4.00, "front_left"), 10)
-        self.create_subscription(LaserScan, "tof/front_right", lambda m: self._on_tof(m, 0.288, -0.158, 0.140, 0.0, 4.00, "front_right"), 10)
+        # Forward pair is pitched 12 deg down so a flat-ground return sits near
+        # 0.67 m; a longer/absent return means a crater or drop-off ahead.
+        self.create_subscription(LaserScan, "tof/front_left", lambda m: self._on_tof_front(m, 0.288, +0.158, 0.140, 0.0, 4.00, "front_left", 0.2094), 10)
+        self.create_subscription(LaserScan, "tof/front_right", lambda m: self._on_tof_front(m, 0.288, -0.158, 0.140, 0.0, 4.00, "front_right", 0.2094), 10)
         self.create_subscription(LaserScan, "tof/left", lambda m: self._on_tof(m, 0.000, +0.192, 0.140, 0.5 * math.pi, 2.00, "left"), 10)
         self.create_subscription(LaserScan, "tof/right", lambda m: self._on_tof(m, 0.000, -0.192, 0.140, -0.5 * math.pi, 2.00, "right"), 10)
-        self.create_subscription(LaserScan, "tof/rear", lambda m: self._on_tof(m, -0.288, 0.000, 0.134, math.pi, 2.00, "rear"), 10)
+        self.create_subscription(LaserScan, "tof/rear_left", lambda m: self._on_tof(m, -0.288, +0.158, 0.134, math.pi, 2.00, "rear_left"), 10)
+        self.create_subscription(LaserScan, "tof/rear_right", lambda m: self._on_tof(m, -0.288, -0.158, 0.134, math.pi, 2.00, "rear_right"), 10)
+        self._front_ground_s = {"front_left": -1e9, "front_right": -1e9}
         self.last_slam_rx_s: float = -100.0
         if self.enable_slam_fusion:
             self.create_subscription(OccupancyGrid, self.slam_grid_topic, self._on_slam_grid, 3)
@@ -213,7 +214,7 @@ class ObstacleGapMapperNode(Node):
         self._seal_thickness = max(3, int(math.ceil(0.25 / self.RES_M)))
 
         self.create_timer(0.20, self._publish_map_and_gaps)
-        self.get_logger().info("ObstacleGapMapper initialized (Log-Odds 2.5D + 5x ToF + Sharp IR + OpenCV ESDF)")
+        self.get_logger().info("ObstacleGapMapper initialized (Log-Odds 2.5D + 6x ToF ring + OpenCV ESDF)")
 
     @staticmethod
     def _stamp_sec(stamp) -> float:
@@ -311,63 +312,111 @@ class ObstacleGapMapperNode(Node):
             if last_tof_hit is not None and delta_lo > 0.0:
                 last_tof_hit[iy, ix] = self.get_clock().now().nanoseconds * 1e-9
 
-    def _on_sharp_front(self, msg: LaserScan, y_mount: float) -> None:
-        # Ignore < 0.12 m (Sharp GP2Y0A21YK0F non-monotonic deadband) & > 0.76 m
-        if self.clear_free_space and msg.ranges and any(math.isinf(r) or r > 0.76 for r in msg.ranges):
-            rx, ry, ryaw = self.rover_world
-            cy, sy_r = math.cos(ryaw), math.sin(ryaw)
-            ox = rx + cy * 0.32 - sy_r * y_mount
-            oy = ry + sy_r * 0.32 + cy * y_mount
-            wx = rx + cy * (0.32 + 0.72) - sy_r * y_mount
-            wy = ry + sy_r * (0.32 + 0.72) + cy * y_mount
-            self._mark_free_rays(rx, ry, ryaw, np.array([wx], np.float32), np.array([wy], np.float32), origin_xy=(ox, oy), source="tof")
-        vals = [r for r in msg.ranges if 0.12 <= r <= 0.76]
-        if not vals:
-            return
-        r_min = min(vals)
-        # Only register obstacle if pitch isn't tilting beam straight into flat sand
-        eff_pitch = 0.05 + max(0.0, self.rover_pitch)
-        if r_min * math.sin(eff_pitch) < 0.095:
-            self._inject_world_hit(0.32 + r_min, y_mount, +0.15, +1.10)
-
-    def _on_sharp_crater(self, msg: LaserScan, y_mount: float) -> None:
-        vals = [r for r in msg.ranges if 0.12 <= r <= 0.78]
-        if not vals:
-            return
-        r_meas = max(vals)
-        eff_pitch = max(0.20, 0.55 + self.rover_pitch)
-        r_flat_expected = 0.115 / math.sin(eff_pitch)
-        # Starting/Construction Zone (x <= 2.10m) & Excavation Zone (x >= 7.45m) have no craters
+    def _note_crater_at_base(self, bx: float, by: float) -> None:
+        """Vote a crater at a base-footprint point (already on the near edge)."""
         rx, ry, ryaw = self.rover_world
-        hit_wx = rx + math.cos(ryaw) * (0.32 + r_meas * math.cos(eff_pitch)) - math.sin(ryaw) * y_mount
-        if getattr(self, "exclude_competition_crater_zones", True) and (hit_wx <= 2.10 or hit_wx >= 7.45):
+        cy, sy_r = math.cos(ryaw), math.sin(ryaw)
+        wx = rx + cy * bx - sy_r * by
+        wy = ry + sy_r * bx + cy * by
+        # Starting/Construction Zone (x <= 2.10m) & Excavation Zone (x >= 7.45m) have no craters.
+        if getattr(self, "exclude_competition_crater_zones", True) and (wx <= 2.10 or wx >= 7.45):
             return
-        if r_meas > r_flat_expected + 0.055:
-            # Mark the expected ground intersection: the measured bottom lies
-            # beyond the near edge and is too late for a wheel-drop warning.
-            bx = 0.32 + r_flat_expected * math.cos(eff_pitch)
-            self._inject_world_hit(bx, y_mount, -0.10, +1.25)
-            wx = rx + math.cos(ryaw) * bx - math.sin(ryaw) * y_mount
-            wy = ry + math.sin(ryaw) * bx + math.cos(ryaw) * y_mount
-            ix, iy = int(wx / self.RES_M), int(wy / self.RES_M)
-            if 0 <= ix < self.nx and 0 <= iy < self.ny:
-                self.crater_hits[iy, ix] += 1
-                total_hits = getattr(self, "crater_total_hits", None)
-                if total_hits is not None:
-                    total_hits[iy, ix] += 1
-                # Temporal support across a 3x3 neighbourhood: a moving rover shifts
-                # the ground intersection by a few centimetres per frame, so requiring
-                # two hits in the *same* cell could never latch a real crater.
-                local_hits = int(self.crater_hits[max(0, iy - 1):iy + 2, max(0, ix - 1):ix + 2].sum())
-                if self.crater_hits[iy, ix] >= 2 or local_hits >= 2:
-                    self.crater_latched[iy, ix] = True
-                    # Stamp the evidence so the map-level re-confirmation can let
-                    # this latch expire if the IR was lying (reflection/edge).
-                    last_s = getattr(self, "crater_last_s", None)
-                    if last_s is not None:
-                        last_s[max(0, iy - 1):iy + 2, max(0, ix - 1):ix + 2] = (
-                            self.get_clock().now().nanoseconds * 1e-9
-                        )
+        self._inject_world_hit(bx, by, -0.10, +1.25)
+        ix, iy = int(wx / self.RES_M), int(wy / self.RES_M)
+        if not (0 <= ix < self.nx and 0 <= iy < self.ny):
+            return
+        self.crater_hits[iy, ix] += 1
+        total_hits = getattr(self, "crater_total_hits", None)
+        if total_hits is not None:
+            total_hits[iy, ix] += 1
+        # Temporal support across a 3x3 neighbourhood: a moving rover shifts the
+        # ground intersection by a few centimetres per frame, so requiring two
+        # hits in the *same* cell could never latch a real crater.
+        local_hits = int(self.crater_hits[max(0, iy - 1):iy + 2, max(0, ix - 1):ix + 2].sum())
+        if self.crater_hits[iy, ix] >= 2 or local_hits >= 2:
+            self.crater_latched[iy, ix] = True
+            last_s = getattr(self, "crater_last_s", None)
+            if last_s is not None:
+                last_s[max(0, iy - 1):iy + 2, max(0, ix - 1):ix + 2] = (
+                    self.get_clock().now().nanoseconds * 1e-9
+                )
+
+    def _on_tof_front(self, msg: LaserScan, sx: float, sy: float, sz: float,
+                      syaw: float, max_r: float, name: str, pitch: float) -> None:
+        """Forward ToF pair pitched down: separate obstacles from ground and craters.
+
+        The beam intersects flat ground at ``r_ground = sz / sin(pitch)``. A
+        shorter return is an object standing above the sand; a longer or absent
+        return is a drop-off. Ground returns are *not* mapped as obstacles, which
+        is the whole reason this handler exists.
+        """
+        if not msg.ranges:
+            return
+        t_scan = self._stamp_sec(msg.header.stamp)
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        if t_scan <= 0.0:
+            t_scan = now_s
+        if now_s - t_scan > 0.8 or now_s < t_scan - 0.1:
+            return
+        self.last_tof_stamp = msg.header.stamp
+        self.last_tof_rx_s = now_s
+        rx, ry, ryaw, _wz = self._interpolate_pose(t_scan)
+
+        ranges = _apply_tof_calibration(getattr(self, "tof_cal", None), name, np.asarray(msg.ranges, dtype=np.float32))
+        if not ranges.size:
+            return
+        range_min = max(0.03, float(msg.range_min))
+        eff_max = min(max_r, float(msg.range_max) if msg.range_max > 0.1 else max_r)
+        n_rays = ranges.size
+        angles = syaw + msg.angle_min + np.arange(n_rays, dtype=np.float32) * msg.angle_increment
+        eff_pitch = max(0.08, pitch + float(getattr(self, "rover_pitch", 0.0)))
+        sin_p, cos_p = math.sin(eff_pitch), math.cos(eff_pitch)
+        ground_slant = sz / max(1e-4, sin_p)
+        ground_horiz = sz / max(1e-4, math.tan(eff_pitch))
+        tol_obs = 0.055
+        tol_drop = 0.16
+
+        finite = np.isfinite(ranges) & (ranges >= range_min)
+        obstacle = finite & (ranges < ground_slant - tol_obs)
+        ground = finite & (np.abs(ranges - ground_slant) <= tol_drop)
+        drop = (finite & (ranges > ground_slant + tol_drop)) | (np.isinf(ranges) & (ranges > 0.0)) | np.isnan(ranges)
+
+        # Free space up to the ground/obstacle return; a drop is only clear up to
+        # the expected ground intersection (the near crater lip).
+        horiz = np.where(finite, ranges * cos_p, ground_horiz).astype(np.float32)
+        horiz = np.minimum(horiz, ground_horiz)
+        bx = sx + horiz * np.cos(angles)
+        by = sy + horiz * np.sin(angles)
+        cy, sy_r = math.cos(ryaw), math.sin(ryaw)
+        wx = rx + cy * bx - sy_r * by
+        wy = ry + sy_r * bx + cy * by
+        ox = rx + cy * sx - sy_r * sy
+        oy = ry + sy_r * sx + cy * sy
+        if self.clear_free_space:
+            self._mark_free_rays(
+                rx, ry, ryaw, wx, wy,
+                origin_xy=(ox, oy),
+                stop_short=obstacle,
+                source="tof",
+            )
+
+        for a, b in zip(bx[obstacle], by[obstacle]):
+            self._inject_world_hit(float(a), float(b), +0.10, +1.10)
+
+        if np.any(ground):
+            self._front_ground_s[name] = now_s
+        if int(np.count_nonzero(drop)) >= 3 and abs(_wz) <= 0.50:
+            # Warn at the near lip, not at the far bottom. A no-return frame is
+            # trusted only when this sensor saw flat ground very recently.
+            recent_ground = (now_s - self._front_ground_s.get(name, -1e9)) < 1.5
+            valid_drop = int(np.count_nonzero(finite & (ranges > ground_slant + tol_drop))) >= 3
+            if valid_drop or recent_ground:
+                idx = int(np.nanargmax(np.where(finite, ranges, np.inf)))
+                theta = float(angles[idx])
+                self._note_crater_at_base(
+                    sx + ground_horiz * math.cos(theta),
+                    sy + ground_horiz * math.sin(theta),
+                )
 
     def _load_sensor_calibration(self, path: str) -> None:
         """Load ToF scale/bias and fusion weights; fall back to identity."""
@@ -630,8 +679,8 @@ class ObstacleGapMapperNode(Node):
         # Downweight updates slightly during very fast spins to prevent blur
         turn_scale = 0.55 if abs(wz_at_t) > 0.70 else 1.0
 
-        # Only Obstacle Zone (2.10m < wx < 7.45m) within <=2.35m and low angular spin has reliable crater depth
-        in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (2.35 ** 2)
+        # Only Obstacle Zone (2.10m < wx < 7.45m) within <=2.05m and low angular spin has accurate crater depth
+        in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (2.05 ** 2)
         crater_zone = ((wx > 2.10) & (wx < 7.45)) if getattr(self, "exclude_competition_crater_zones", True) else np.ones(wx.shape, dtype=bool)
         obs_h = float(getattr(self, "camera_obs_h", 0.10))
         is_crater_pt = (wh < -float(getattr(self, "camera_crater_d", 0.055))) & crater_zone & in_crater_rng & (abs(wz_at_t) <= 0.35)
@@ -972,7 +1021,7 @@ class ObstacleGapMapperNode(Node):
         # its near rim could still be entered from the far/unknown side.
         k_danger = getattr(self, "_k_danger", None)
         if k_danger is None:
-            danger_cells = max(1, int(math.ceil(0.85 / self.RES_M)))
+            danger_cells = max(1, int(math.ceil(0.48 / self.RES_M)))
             k_danger = cv2.getStructuringElement(
                 cv2.MORPH_ELLIPSE, (2 * danger_cells + 1, 2 * danger_cells + 1)
             )
@@ -1005,10 +1054,10 @@ class ObstacleGapMapperNode(Node):
         # falsely bridging wider navigable corridors between bounding-box approximations.
         free_u8 = (~hard_mask).astype(np.uint8)
         dist_m = cv2.distanceTransform(free_u8, cv2.DIST_L2, 3) * self.RES_M
-        # Comfortable two-band clearance field: strong push 0.60m beyond the hard inflation
-        # plus long-range gradient out to 1.15m so routes stay comfortably centered in corridors.
-        near_band = np.clip((0.60 - dist_m) / 0.60, 0.0, 1.0) * 65.0
-        far_band = np.clip((1.15 - dist_m) / 1.15, 0.0, 1.0) * 24.0
+        # Snappy ~50 cm clearance field: push strongly in the inner 32cm skirt and fade out
+        # by 55cm beyond lethal inflation so the rover takes fast, easy corridors smoothly.
+        near_band = np.clip((0.32 - dist_m) / 0.32, 0.0, 1.0) * 58.0
+        far_band = np.clip((0.55 - dist_m) / 0.55, 0.0, 1.0) * 22.0
         esdf_cost = np.clip(near_band + far_band, 0.0, 86.0)
 
         # 2.5D Traversability slope/roughness penalty (0..22) on observed free cells

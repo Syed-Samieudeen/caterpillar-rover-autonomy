@@ -38,6 +38,274 @@ from sensor_msgs.msg import CameraInfo, Image, Imu, PointCloud2, PointField
 from std_msgs.msg import Float32MultiArray, Header, String
 
 
+OBJECT_COLORS = (
+    (0, 225, 255),
+    (60, 240, 120),
+    (255, 190, 50),
+    (255, 110, 210),
+    (80, 160, 255),
+    (170, 255, 90),
+)
+
+
+def segment_depth_objects(
+    depth_m: np.ndarray,
+    x_cam_m: np.ndarray,
+    y_cam_m: np.ndarray,
+    fx: float,
+    fy: float,
+    min_depth_m: float = 0.35,
+    max_depth_m: float = 4.5,
+    min_area_px: int = 180,
+    max_objects: int = 5,
+    conf_map: Optional[np.ndarray] = None,
+    min_obj_conf: float = 0.25,
+    y_offset: int = 0,
+):
+    """Segment distinct foreground obstacles/objects using depth-discontinuity silhouettes."""
+    h, w = depth_m.shape[:2]
+    valid = np.isfinite(depth_m) & (depth_m >= min_depth_m) & (depth_m <= max_depth_m)
+    if not np.any(valid):
+        return [], np.zeros((h, w), dtype=np.int32)
+
+    z_clean = np.where(valid, depth_m, 0.0)
+    dx_b = np.abs(np.diff(z_clean, axis=1, prepend=z_clean[:, :1]))
+    dx_f = np.abs(np.diff(z_clean, axis=1, append=z_clean[:, -1:]))
+    dy_b = np.abs(np.diff(z_clean, axis=0, prepend=z_clean[:1, :]))
+    dy_f = np.abs(np.diff(z_clean, axis=0, append=z_clean[-1:, :]))
+    jump_thresh = np.maximum(0.08, 0.08 * z_clean)
+    edge_break = (
+        (dx_b > jump_thresh) | (dx_f > jump_thresh) | (dy_b > jump_thresh) | (dy_f > jump_thresh)
+    )
+    fg_mask = (valid & (~edge_break)).astype(np.uint8)
+    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(fg_mask, connectivity=4)
+    max_area_px = int(0.55 * h * w)
+    candidates = []
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < min_area_px or area > max_area_px:
+            continue
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        roi_lbl = labels[y:y + bh, x:x + bw] == lbl
+        z_roi = depth_m[y:y + bh, x:x + bw][roi_lbl]
+        x_roi = x_cam_m[y:y + bh, x:x + bw][roi_lbl]
+        y_roi = y_cam_m[y:y + bh, x:x + bw][roi_lbl]
+        fin = np.isfinite(z_roi) & (z_roi > 0.0) & np.isfinite(x_roi) & np.isfinite(y_roi)
+        if np.count_nonzero(fin) < max(25, min_area_px // 5):
+            continue
+        z_ok = z_roi[fin]
+        ranges = np.sqrt(x_roi[fin] ** 2 + y_roi[fin] ** 2 + z_ok ** 2)
+        med_z = float(np.median(z_ok))
+        med_range = float(np.median(ranges))
+        front_range = float(np.percentile(ranges, 20))
+        iqr_z = float(np.percentile(z_ok, 75) - np.percentile(z_ok, 25))
+        consistency = max(0.0, 1.0 - iqr_z / max(0.15, 0.25 * med_z))
+        if conf_map is not None:
+            c_roi = conf_map[y:y + bh, x:x + bw][roi_lbl][fin]
+            mean_c = float(np.mean(c_roi)) if c_roi.size else 0.0
+            obj_conf = max(0.0, min(1.0, 0.65 * mean_c + 0.35 * consistency))
+        else:
+            obj_conf = consistency
+        if obj_conf < min_obj_conf:
+            continue
+        width_cm = (float(bw) * med_z / max(1.0, float(fx))) * 100.0
+        height_cm = (float(bh) * med_z / max(1.0, float(fy))) * 100.0
+        candidates.append(dict(
+            label_id=lbl,
+            bbox=(x, y + y_offset, bw, bh),
+            roi_bbox=(x, y, bw, bh),
+            centroid=(int(round(centroids[lbl, 0])), int(round(centroids[lbl, 1])) + y_offset),
+            area_px=area,
+            z_m=round(med_z, 3),
+            range_m=round(med_range, 3),
+            front_range_m=round(front_range, 3),
+            width_cm=round(width_cm, 1),
+            height_cm=round(height_cm, 1),
+            conf_pct=round(obj_conf * 100.0, 1),
+        ))
+
+    candidates.sort(key=lambda item: (-item["conf_pct"] * item["area_px"], item["front_range_m"]))
+    selected = candidates[:max_objects]
+    selected.sort(key=lambda item: item["front_range_m"])
+    for idx, obj in enumerate(selected, start=1):
+        obj["id"] = idx
+        obj["color"] = OBJECT_COLORS[(idx - 1) % len(OBJECT_COLORS)]
+    return selected, labels
+
+
+class StableObjectTracker:
+    """Keep persistent IDs (#1, #2, ...) and filter frame-to-frame object flicker."""
+
+    def __init__(self, alpha: float = 0.28, max_missed: int = 5, min_hits: int = 2, max_tracks: int = 5):
+        self.alpha = float(alpha)
+        self.max_missed = int(max_missed)
+        self.min_hits = int(min_hits)
+        self.max_tracks = int(max_tracks)
+        self._next_id = 1
+        self._tracks = []
+
+    @staticmethod
+    def _bbox_iou(b1, b2) -> float:
+        x1, y1, w1, h1 = b1
+        x2, y2, w2, h2 = b2
+        ix1, iy1 = max(x1, x2), max(y1, y2)
+        ix2, iy2 = min(x1 + w1, x2 + w2), min(y1 + h1, y2 + h2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return 0.0
+        inter = float((ix2 - ix1) * (iy2 - iy1))
+        union = float(w1 * h1 + w2 * h2 - inter)
+        return inter / max(1.0, union)
+
+    def update(self, detections):
+        used_dets = set()
+        for tr in self._tracks:
+            best_score, best_idx = 0.0, -1
+            for i, det in enumerate(detections):
+                if i in used_dets:
+                    continue
+                iou = self._bbox_iou(tr["bbox"], det["bbox"])
+                dist_px = math.hypot(tr["centroid"][0] - det["centroid"][0], tr["centroid"][1] - det["centroid"][1])
+                dz = abs(tr["z_m"] - det["z_m"]) / max(0.3, tr["z_m"])
+                if (iou < 0.15 and dist_px > 55.0) or dz > 0.35:
+                    continue
+                score = iou + max(0.0, 1.0 - dist_px / 80.0) * 0.5 - dz * 0.4
+                if score > best_score:
+                    best_score, best_idx = score, i
+            if best_idx >= 0:
+                used_dets.add(best_idx)
+                det = detections[best_idx]
+                a = self.alpha
+                bx = tuple(int(round(a * d + (1.0 - a) * o)) for o, d in zip(tr["bbox"], det["bbox"]))
+                cx = int(round(a * det["centroid"][0] + (1.0 - a) * tr["centroid"][0]))
+                cy = int(round(a * det["centroid"][1] + (1.0 - a) * tr["centroid"][1]))
+                tr.update(
+                    label_id=det["label_id"],
+                    roi_bbox=det["roi_bbox"],
+                    bbox=bx,
+                    centroid=(cx, cy),
+                    area_px=det["area_px"],
+                    z_m=round(a * det["z_m"] + (1.0 - a) * tr["z_m"], 3),
+                    range_m=round(a * det["range_m"] + (1.0 - a) * tr["range_m"], 3),
+                    front_range_m=round(a * det["front_range_m"] + (1.0 - a) * tr["front_range_m"], 3),
+                    width_cm=round(a * det["width_cm"] + (1.0 - a) * tr["width_cm"], 1),
+                    height_cm=round(a * det["height_cm"] + (1.0 - a) * tr["height_cm"], 1),
+                    conf_pct=round(a * det["conf_pct"] + (1.0 - a) * tr["conf_pct"], 1),
+                    hits=min(100, tr["hits"] + 1),
+                    missed=0,
+                )
+            else:
+                tr["missed"] += 1
+                tr["label_id"] = -1
+        self._tracks = [tr for tr in self._tracks if tr["missed"] <= self.max_missed]
+        for i, det in enumerate(detections):
+            if i in used_dets or len(self._tracks) >= self.max_tracks:
+                continue
+            tid = self._next_id
+            self._next_id += 1
+            item = dict(det)
+            item["id"] = tid
+            item["color"] = OBJECT_COLORS[(tid - 1) % len(OBJECT_COLORS)]
+            item["hits"] = 1
+            item["missed"] = 0
+            self._tracks.append(item)
+        visible = [tr for tr in self._tracks if tr["hits"] >= self.min_hits and tr["missed"] == 0]
+        visible.sort(key=lambda item: item["front_range_m"])
+        return visible
+
+
+def render_study_panel(
+    left_gray: np.ndarray,
+    full_depth_m: np.ndarray,
+    objects,
+    label_map: Optional[np.ndarray],
+    y_offset: int,
+    min_depth_m: float,
+    max_depth_m: float,
+    mean_conf_pct: float,
+    scale_state: Optional[dict] = None,
+) -> np.ndarray:
+    """Render side-by-side rectified left + segmented objects & Turbo depth study panel."""
+    h, w = left_gray.shape[:2]
+    vis_l = cv2.cvtColor(left_gray, cv2.COLOR_GRAY2BGR) if left_gray.ndim == 2 else left_gray.copy()
+    valid = np.isfinite(full_depth_m) & (full_depth_m > 0.0)
+    lo, hi = float(min_depth_m), float(max_depth_m)
+    if np.count_nonzero(valid) >= 40:
+        z_vals = full_depth_m[valid]
+        lo_r = max(float(min_depth_m), float(np.percentile(z_vals, 5)))
+        hi_r = min(float(max_depth_m), max(lo_r + 0.6, float(np.percentile(z_vals, 95))))
+        if scale_state is not None and "lo" in scale_state:
+            lo = 0.15 * lo_r + 0.85 * scale_state["lo"]
+            hi = 0.15 * hi_r + 0.85 * scale_state["hi"]
+        else:
+            lo, hi = lo_r, hi_r
+        if scale_state is not None:
+            scale_state["lo"], scale_state["hi"] = lo, hi
+
+    norm = np.clip((full_depth_m - lo) / max(0.2, hi - lo), 0.0, 1.0)
+    u8 = np.where(valid, ((1.0 - norm) * 255.0).astype(np.uint8), 0)
+    depth_vis = cv2.applyColorMap(u8, cv2.COLORMAP_TURBO)
+    depth_vis[~valid] = (28, 30, 34)
+    if np.any(valid):
+        quant = np.where(valid, np.floor(full_depth_m / 0.50).astype(np.int32), -1)
+        c_edge = (
+            (np.abs(np.diff(quant, axis=1, prepend=quant[:, :1])) > 0)
+            | (np.abs(np.diff(quant, axis=0, prepend=quant[:1, :])) > 0)
+        ) & valid
+        depth_vis[c_edge] = (15, 15, 15)
+
+    if objects and label_map is not None:
+        overlay = vis_l.copy()
+        for obj in objects:
+            if obj.get("label_id", -1) < 0:
+                continue
+            rx, ry, rbw, rbh = obj["roi_bbox"]
+            m = (label_map[ry:ry + rbh, rx:rx + rbw] == obj["label_id"])
+            iy = ry + y_offset
+            overlay[iy:iy + rbh, rx:rx + rbw][m] = obj["color"]
+        vis_l = cv2.addWeighted(overlay, 0.22, vis_l, 0.78, 0.0)
+        for obj in objects:
+            x, y, bw, bh = obj["bbox"]
+            col = obj["color"]
+            cv2.rectangle(vis_l, (x, y), (x + bw, y + bh), col, 2)
+            cv2.rectangle(depth_vis, (x, y), (x + bw, y + bh), col, 2)
+            badge = f"#{obj['id']} {obj['range_m']:.2f}m"
+            (tw, th), _ = cv2.getTextSize(badge, 0, 0.42, 1)
+            tx, ty = max(2, x), max(16, y - 3)
+            cv2.rectangle(vis_l, (tx - 2, ty - th - 3), (tx + tw + 3, ty + 2), (16, 18, 22), -1)
+            cv2.putText(vis_l, badge, (tx, ty), 0, 0.42, col, 1)
+            cv2.rectangle(depth_vis, (tx - 2, ty - th - 3), (tx + tw + 3, ty + 2), (16, 18, 22), -1)
+            cv2.putText(depth_vis, badge, (tx, ty), 0, 0.42, col, 1)
+
+    cov_pct = 100.0 * float(np.count_nonzero(valid)) / max(1, h * w)
+    cv2.rectangle(vis_l, (4, 4), (w - 4, 24), (16, 18, 22), -1)
+    cv2.putText(vis_l, f"Stereo Study (B=25cm) | avg_conf={mean_conf_pct:.0f}% | valid={cov_pct:.0f}%",
+                (8, 18), 0, 0.40, (0, 255, 255), 1)
+    if objects:
+        cv2.rectangle(vis_l, (4, 28), (245, 34 + 16 * len(objects)), (16, 18, 22), -1)
+        for idx_r, obj in enumerate(objects):
+            ry = 28 + 16 * (idx_r + 1) - 2
+            cv2.putText(vis_l, f"#{obj['id']}: {obj['range_m']:.2f}m ({obj['width_cm']:.0f}x{obj['height_cm']:.0f}cm) {obj['conf_pct']:.0f}%",
+                        (8, ry), 0, 0.36, obj["color"], 1)
+
+    bar_w = 64
+    legend = np.full((h, bar_w, 3), (22, 24, 28), dtype=np.uint8)
+    pad_t, pad_b = 22, 18
+    bar_h = max(32, h - pad_t - pad_b)
+    grad = np.linspace(255, 0, bar_h, dtype=np.uint8)[:, None]
+    legend[pad_t:pad_t + bar_h, 6:20] = cv2.applyColorMap(np.repeat(grad, 14, axis=1), cv2.COLORMAP_TURBO)
+    for frac in (0.0, 0.25, 0.50, 0.75, 1.0):
+        yy = int(round(pad_t + frac * (bar_h - 1)))
+        cv2.putText(legend, f"{lo + frac * (hi - lo):.1f}m", (24, yy + 3), 0, 0.33, (230, 230, 230), 1)
+    cv2.putText(legend, "NEAR", (4, 14), 0, 0.32, (80, 120, 255), 1)
+    cv2.putText(legend, "FAR", (6, h - 5), 0, 0.32, (255, 180, 80), 1)
+    return np.hstack([vis_l, depth_vis, legend])
+
+
 def _load_yaml_matrix(entry: dict) -> np.ndarray:
     return np.array(entry["data"], dtype=np.float64).reshape(int(entry["rows"]), int(entry["cols"]))
 
@@ -56,8 +324,8 @@ def fit_ground_plane_ransac(
     if pts.shape[0] < 40:
         return np.array([0.0, 0.0, 1.0], dtype=np.float32), 0.0
 
-    # Candidate near-ground points (0.40 m .. 3.20 m ahead, within +/-0.24 m of nominal sand for sloped dunes/berms)
-    cand_mask = (pts[:, 0] > 0.40) & (pts[:, 0] < 3.20) & (np.abs(pts[:, 2]) < 0.24)
+    # Candidate near-ground foreground sand points (0.55 m .. 1.85 m ahead, +/-0.14 m from nominal sand)
+    cand_mask = (pts[:, 0] > 0.55) & (pts[:, 0] < 1.85) & (np.abs(pts[:, 2]) < 0.14)
     cand = pts[cand_mask]
     if cand.shape[0] < 35:
         return np.array([0.0, 0.0, 1.0], dtype=np.float32), 0.0
@@ -84,8 +352,8 @@ def fit_ground_plane_ransac(
         n = n / norm
         if n[2] < 0.0:
             n = -n
-        # Reject steep vertical rock faces (> 22 deg slope cannot be sand ground)
-        if n[2] < 0.925:
+        # Reject steep tilted fits (> 10 deg cannot be arena sand floor)
+        if n[2] < 0.985:
             continue
         d = -float(np.dot(n, p0))
         # The support plane must pass near nominal ground under the rover.
@@ -119,7 +387,7 @@ class StereoDepthCalibratorNode(Node):
         self.declare_parameter("cam_mount_z", 0.255)
         self.declare_parameter("cam_pitch_rad", 0.14)
         self.declare_parameter("min_depth_m", 0.32)
-        self.declare_parameter("max_depth_m", 4.50)
+        self.declare_parameter("max_depth_m", 2.60)
         self.declare_parameter("process_width", 320)
         self.declare_parameter("process_height", 180)
         self.declare_parameter("roi_y_frac", 0.38)
@@ -128,6 +396,10 @@ class StereoDepthCalibratorNode(Node):
         self.declare_parameter("loose_sand_mode", True)
         self.declare_parameter("max_sync_dt_s", 0.008)
         self.declare_parameter("target_fps", 8.0)
+        self.declare_parameter("temporal_alpha", 0.35)
+        self.declare_parameter("min_confidence", 0.25)
+        self.declare_parameter("min_object_area_px", 200)
+        self.declare_parameter("max_segmented_objects", 5)
         self.declare_parameter("simulate_calibration_failure", False)
         self.declare_parameter("require_calibrated", False)
         # A calibration that does not actually rectify the pair is worse than
@@ -154,6 +426,10 @@ class StereoDepthCalibratorNode(Node):
         self.loose_sand_mode = bool(self.get_parameter("loose_sand_mode").value)
         self.max_sync_dt = float(self.get_parameter("max_sync_dt_s").value)
         self.min_period_s = 1.0 / max(1.0, float(self.get_parameter("target_fps").value))
+        self.temporal_alpha = float(max(0.0, min(1.0, self.get_parameter("temporal_alpha").value)))
+        self.min_conf = float(max(0.0, min(0.90, self.get_parameter("min_confidence").value)))
+        self.min_obj_area_px = int(self.get_parameter("min_object_area_px").value)
+        self.max_seg_objects = int(self.get_parameter("max_segmented_objects").value)
         self.sim_cal_failure = bool(self.get_parameter("simulate_calibration_failure").value)
         self.require_calibrated = bool(self.get_parameter("require_calibrated").value)
         self.calibration_failed = self.sim_cal_failure
@@ -196,6 +472,12 @@ class StereoDepthCalibratorNode(Node):
         self._v_lut: Optional[np.ndarray] = None
         self._plane_normal = np.array([0.0, 0.0, 1.0], dtype=np.float32)
         self._plane_d = 0.0
+        self._ema_disp: Optional[np.ndarray] = None
+        self._disp_hits: Optional[np.ndarray] = None
+        self._jump_streak: Optional[np.ndarray] = None
+        self._obj_tracker = StableObjectTracker(alpha=0.28, max_missed=5, min_hits=2, max_tracks=self.max_seg_objects)
+        self._study_scale: dict = {}
+        self._mean_conf_pct = 0.0
 
         # StereoSGBM-3WAY scaled to process_width (80 at 320x180, 160 at 640x360 -> ~0.42m min range at B=250mm)
         fx_full_est = self.fx if self.fx is not None else (1280.0 / (2.0 * math.tan(1.75 / 2.0)))
@@ -203,8 +485,8 @@ class StereoDepthCalibratorNode(Node):
         fx_proc_est = fx_full_est * (float(self.proc_w) / calib_w)
         req_disp = (fx_proc_est * self.baseline) / max(0.38, self.min_depth + 0.09)
         self.num_disparities = max(64, min(192, int(math.ceil(req_disp / 16.0)) * 16))
-        block_size = 5
-        p2_mult = 40 if self.loose_sand_mode else 32
+        block_size = 7 if self.loose_sand_mode else 5
+        p2_mult = 56 if self.loose_sand_mode else 32
         uniq = 10 if self.loose_sand_mode else 15
         sp_win = 120 if self.loose_sand_mode else 100
         sp_rng = 2 if self.loose_sand_mode else 1
@@ -225,7 +507,7 @@ class StereoDepthCalibratorNode(Node):
             self.sgbm_right = cv2.ximgproc.createRightMatcher(self.sgbm_left)
             self.wls_filter = cv2.ximgproc.createDisparityWLSFilter(matcher_left=self.sgbm_left)
             self.wls_filter.setLambda(8000.0 if self.loose_sand_mode else 6000.0)
-            self.wls_filter.setSigmaColor(1.0 if self.loose_sand_mode else 1.2)
+            self.wls_filter.setSigmaColor(1.8 if self.loose_sand_mode else 1.2)
         else:
             self.sgbm_right = None
             self.wls_filter = None
@@ -239,6 +521,8 @@ class StereoDepthCalibratorNode(Node):
         self.rect_pub = self.create_publisher(Image, "stereo/left_rect", 5)
         self.rect_info_pub = self.create_publisher(CameraInfo, "stereo/left_rect/camera_info", 5)
         self.depth_pub = self.create_publisher(Image, "stereo/depth_image", 5)
+        self.study_pub = self.create_publisher(Image, "stereo/study_image", 5)
+        self.seg_pub = self.create_publisher(String, "stereo/segmented_objects", 5)
         self.plane_pub = self.create_publisher(Float32MultiArray, "stereo/ground_plane", 5)
         self.status_pub = self.create_publisher(String, "stereo/status", 5)
         self.create_timer(0.25, self._publish_status)
@@ -362,6 +646,7 @@ class StereoDepthCalibratorNode(Node):
             "camera_degraded": bool(self.camera_degraded),
             "degraded_reason": self.degraded_reason,
             "valid_depth_ratio": round(self._valid_depth_ratio, 3),
+            "mean_confidence_pct": round(self._mean_conf_pct, 1),
             "reason": self.cal_fail_reason,
             "t_s": round(now_s, 3),
         })
@@ -470,27 +755,30 @@ class StereoDepthCalibratorNode(Node):
         if self.use_wls and self.sgbm_right is not None and self.wls_filter is not None:
             disp_r = self.sgbm_right.compute(right_roi, left_roi)
             disp_filt = self.wls_filter.filter(disp_l, left_roi, None, disp_r)
-            conf_map = self.wls_filter.getConfidenceMap()  # float32 0..255
-            disp_f = disp_filt.astype(np.float32) / 16.0
+            if self.loose_sand_mode:
+                disp_filt = cv2.medianBlur(disp_filt, 5)
+            wls_norm = self.wls_filter.getConfidenceMap().astype(np.float32) / 255.0
+            disp_cur = disp_filt.astype(np.float32) / 16.0
         else:
             if self.loose_sand_mode:
                 disp_l = cv2.medianBlur(disp_l, 3)
-            disp_f = disp_l.astype(np.float32) / 16.0
-            conf_map = np.where(disp_f > 1.5, 220.0, 0.0).astype(np.float32)
+            disp_cur = disp_l.astype(np.float32) / 16.0
+            wls_norm = np.where(disp_cur > 1.2, 0.55, 0.0).astype(np.float32)
 
-        # Tighten max scan range during fast angular turns to prevent motion-skew noise
+        valid_cur = disp_cur > 1.2
         eff_max_depth = min(self.max_depth, 2.8) if abs(self.rover_wz) > 0.65 else self.max_depth
-        conf_thresh = 150.0 if self.use_wls else 45.0
-        raw_valid = disp_f > 1.2
-        depth_raw = np.zeros_like(disp_f, dtype=np.float32)
-        depth_raw[raw_valid] = (fx * self.baseline) / disp_f[raw_valid]
-        raw_in_range = raw_valid & (depth_raw >= self.min_depth) & (depth_raw <= eff_max_depth)
-        self._valid_depth_ratio = float(np.count_nonzero(raw_in_range)) / max(1, raw_in_range.size)
+
+        # Navigation depth & 3D cloud ALWAYS use instantaneous LR-consistent disparity (zero turn-smear)
+        depth_nav = np.zeros_like(disp_cur, dtype=np.float32)
+        depth_nav[valid_cur] = (fx * self.baseline) / disp_cur[valid_cur]
+        nav_raw_in_range = valid_cur & (depth_nav >= self.min_depth) & (depth_nav <= eff_max_depth)
+        self._valid_depth_ratio = float(np.count_nonzero(nav_raw_in_range)) / max(1, nav_raw_in_range.size)
         if self._valid_depth_ratio < 0.03:
+            self._mean_conf_pct = 0.0
             self._record_degraded_frame("low_stereo_depth_density")
             return
-        in_range = raw_in_range & (conf_map >= conf_thresh)
-        depth_roi = depth_raw
+        nav_conf_thresh = (24.0 / 255.0) if (self.use_wls and self.loose_sand_mode) else ((95.0 / 255.0) if self.use_wls else (35.0 / 255.0))
+        in_range_nav = nav_raw_in_range & (wls_norm >= nav_conf_thresh)
         self._bad_stereo_frames = 0
         if self.camera_degraded:
             self.get_logger().info("Stereo rock detection recovered; resuming Stereo + ToF fusion.")
@@ -500,13 +788,116 @@ class StereoDepthCalibratorNode(Node):
         # Publish full-ROI uint16 millimeter depth image only when subscribed (saves i3 CPU)
         if self.depth_pub.get_subscription_count() > 0:
             depth_mm = np.zeros((h, w), dtype=np.uint16)
-            depth_mm[y0:h, :][in_range] = np.clip(depth_roi[in_range] * 1000.0, 0, 65535).astype(np.uint16)
+            depth_mm[y0:h, :][in_range_nav] = np.clip(depth_nav[in_range_nav] * 1000.0, 0, 65535).astype(np.uint16)
             depth_msg = self.bridge.cv2_to_imgmsg(depth_mm, encoding="16UC1")
             depth_msg.header.stamp = stamp_l
             depth_msg.header.frame_id = "stereo_left_optical_frame"
             self.depth_pub.publish(depth_msg)
 
-        # Subsample ROI by stride=2 using cached pixel ray LUTs
+        # Study view & object segmentation can use composite WLS+texture+temporal confidence cleanly
+        gx = cv2.Sobel(left_roi, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(left_roi, cv2.CV_32F, 0, 1, ksize=3)
+        tex_blur = cv2.boxFilter(np.sqrt(gx * gx + gy * gy), -1, (7, 7))
+        tex_score = np.clip(tex_blur / 24.0, 0.0, 1.0)
+        stab_score = np.where(valid_cur, 0.65, 0.0).astype(np.float32)
+        if self.temporal_alpha > 0.0 and abs(self.rover_wz) <= 0.15:
+            if self._ema_disp is None or self._ema_disp.shape != disp_cur.shape:
+                self._ema_disp = np.where(valid_cur, disp_cur, 0.0).astype(np.float32)
+                self._disp_hits = np.where(valid_cur, 0.60, 0.0).astype(np.float32)
+                self._jump_streak = np.zeros(disp_cur.shape, dtype=np.uint8)
+            else:
+                has_prev = self._ema_disp > 1.2
+                rel_diff = np.abs(disp_cur - self._ema_disp) / np.maximum(self._ema_disp, 1.2)
+                steady = valid_cur & has_prev & (rel_diff < 0.14)
+                jumped = valid_cur & has_prev & (~steady)
+                fresh = valid_cur & (~has_prev)
+                a = self.temporal_alpha
+                self._ema_disp[steady] = a * disp_cur[steady] + (1.0 - a) * self._ema_disp[steady]
+                self._disp_hits[steady] = np.minimum(1.0, self._disp_hits[steady] + 0.22)
+                self._jump_streak[steady] = 0
+                self._jump_streak[jumped] = np.minimum(10, self._jump_streak[jumped] + 1)
+                accept_jump = jumped & (self._jump_streak >= 2)
+                self._ema_disp[accept_jump] = disp_cur[accept_jump]
+                self._disp_hits[accept_jump] = 0.50
+                self._jump_streak[accept_jump] = 0
+                self._ema_disp[fresh] = disp_cur[fresh]
+                self._disp_hits[fresh] = 0.45
+                self._jump_streak[fresh] = 0
+                missed = ~valid_cur
+                self._disp_hits[missed] = np.maximum(0.0, self._disp_hits[missed] - 0.18)
+                self._jump_streak[missed] = 0
+                self._ema_disp[self._disp_hits <= 0.05] = 0.0
+            disp_study = self._ema_disp
+            stab_score = self._disp_hits
+            valid_study = (disp_study > 1.2) & (stab_score > 0.20)
+        else:
+            self._ema_disp = None
+            disp_study = np.where(valid_cur, disp_cur, 0.0).astype(np.float32)
+            valid_study = valid_cur
+
+        conf_norm = np.clip(
+            0.45 * stab_score + 0.35 * np.clip(wls_norm * 1.4, 0.0, 1.0) + 0.20 * tex_score,
+            0.0, 1.0,
+        ).astype(np.float32)
+        conf_norm[~valid_study] = 0.0
+        depth_study_raw = np.zeros_like(disp_study, dtype=np.float32)
+        depth_study_raw[valid_study] = (fx * self.baseline) / disp_study[valid_study]
+        in_range_study = (
+            valid_study
+            & (depth_study_raw >= self.min_depth)
+            & (depth_study_raw <= eff_max_depth)
+            & (conf_norm >= self.min_conf)
+        )
+        depth_roi_study = np.where(in_range_study, depth_study_raw, 0.0).astype(np.float32)
+        self._mean_conf_pct = float(np.mean(conf_norm[in_range_study]) * 100.0) if np.any(in_range_study) else 0.0
+
+        # Publish depth-discontinuity segmented objects + readable study panel when subscribed
+        if self.seg_pub.get_subscription_count() > 0 or self.study_pub.get_subscription_count() > 0:
+            roi_h, roi_w = depth_roi_study.shape[:2]
+            us_r = np.arange(roi_w, dtype=np.float32)[None, :]
+            vs_r = np.arange(y0, y0 + roi_h, dtype=np.float32)[:, None]
+            x_cam_r = ((us_r - cx) / max(1.0, fx)) * depth_roi_study
+            y_cam_r = ((vs_r - cy) / max(1.0, fy)) * depth_roi_study
+            # Filter out flat sand floor so segmentation highlights actual boulders, walls, and obstacles
+            eff_p = self.cam_pitch + self.rover_pitch
+            zb_r = self.cam_z - math.sin(eff_p) * depth_roi_study + math.cos(eff_p) * (-y_cam_r)
+            depth_obj_roi = np.where((depth_roi_study > 0.0) & (zb_r > 0.055), depth_roi_study, 0.0).astype(np.float32)
+            min_obj_px = max(60, int(round(self.min_obj_area_px * (float(w) / 640.0) ** 2)))
+            raw_objs, lbl_map = segment_depth_objects(
+                depth_obj_roi, x_cam_r, y_cam_r, fx, fy,
+                min_depth_m=self.min_depth, max_depth_m=eff_max_depth,
+                min_area_px=min_obj_px, max_objects=self.max_seg_objects + 2,
+                conf_map=conf_norm, min_obj_conf=self.min_conf, y_offset=y0,
+            )
+            tracked = self._obj_tracker.update(raw_objs)
+            if self.seg_pub.get_subscription_count() > 0:
+                seg_msg = String()
+                seg_msg.data = json.dumps({
+                    "t_s": round(t_l, 3),
+                    "mean_conf_pct": round(self._mean_conf_pct, 1),
+                    "objects": [
+                        {
+                            "id": o["id"], "range_m": o["range_m"], "z_m": o["z_m"],
+                            "width_cm": o["width_cm"], "height_cm": o["height_cm"],
+                            "conf_pct": o["conf_pct"], "bbox": list(o["bbox"]),
+                        }
+                        for o in tracked
+                    ],
+                })
+                self.seg_pub.publish(seg_msg)
+            if self.study_pub.get_subscription_count() > 0:
+                full_d = np.zeros((h, w), dtype=np.float32)
+                full_d[y0:h, :] = depth_roi_study
+                panel = render_study_panel(
+                    left_s, full_d, tracked, lbl_map, y0,
+                    self.min_depth, eff_max_depth, self._mean_conf_pct, self._study_scale,
+                )
+                study_msg = self.bridge.cv2_to_imgmsg(panel, encoding="bgr8")
+                study_msg.header.stamp = stamp_l
+                study_msg.header.frame_id = "stereo_left_optical_frame"
+                self.study_pub.publish(study_msg)
+
+        # Subsample navigation ROI by stride=2 using cached pixel ray LUTs
         stride = 2
         if self._lut_shape != (h, w, y0):
             us_1d = np.arange(0, w, stride, dtype=np.float32)
@@ -516,11 +907,11 @@ class StereoDepthCalibratorNode(Node):
             self._v_lut = (vg - cy) / fy
             self._lut_shape = (h, w, y0)
 
-        mask_sub = in_range[::stride, ::stride]
+        mask_sub = in_range_nav[::stride, ::stride]
         if not np.any(mask_sub):
             return
-        z_cam = depth_roi[::stride, ::stride][mask_sub]
-        conf_sub = (conf_map[::stride, ::stride][mask_sub] / 255.0).astype(np.float32)
+        z_cam = depth_nav[::stride, ::stride][mask_sub]
+        conf_sub = wls_norm[::stride, ::stride][mask_sub].astype(np.float32)
         x_opt = self._u_lut[mask_sub] * z_cam
         y_opt = self._v_lut[mask_sub] * z_cam
 
@@ -556,10 +947,10 @@ class StereoDepthCalibratorNode(Node):
 
         h_rel = pts_xyz @ self._plane_normal + self._plane_d
 
-        # Keep obstacles (+6.5cm .. +40cm, excluding tall wall rails/gantry) & craters (<-4.4cm), plus 1-in-3 ground points
-        is_obstacle = ((h_rel > 0.065) & (h_rel <= 0.40)) | (h_rel < -0.044)
-        is_ground = (h_rel >= -0.044) & (h_rel <= 0.065)
-        ground_idx = np.flatnonzero(is_ground)[::3]
+        # Keep obstacles (+8.5cm .. +40cm, excluding tall wall rails/gantry) & craters (<-7.5cm), plus 1-in-2 ground points
+        is_obstacle = ((h_rel > 0.085) & (h_rel <= 0.40)) | (h_rel < -0.075)
+        is_ground = (h_rel >= -0.075) & (h_rel <= 0.085)
+        ground_idx = np.flatnonzero(is_ground)[::2]
         obs_idx = np.flatnonzero(is_obstacle)
         sel_idx = np.concatenate([obs_idx, ground_idx])
         if sel_idx.size == 0:

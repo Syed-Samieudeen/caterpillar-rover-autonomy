@@ -608,7 +608,7 @@
       <update_rate>10</update_rate>
       <ignition_frame_id>stereo_left_link</ignition_frame_id>
       <camera>
-        <horizontal_fov>1.716</horizontal_fov>
+        <horizontal_fov>1.611</horizontal_fov>
         <image>
           <width>1280</width>
           <height>720</height>
@@ -628,7 +628,7 @@
       <update_rate>10</update_rate>
       <ignition_frame_id>stereo_right_link</ignition_frame_id>
       <camera>
-        <horizontal_fov>1.716</horizontal_fov>
+        <horizontal_fov>1.611</horizontal_fov>
         <image>
           <width>1280</width>
           <height>720</height>

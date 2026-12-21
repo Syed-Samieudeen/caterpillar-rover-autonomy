@@ -63,7 +63,7 @@ def generate_launch_description() -> LaunchDescription:
         "subscribe_rgb": True,
         "subscribe_scan": False,
         "approx_sync": True,
-        "sync_queue_size": 5,
+        "sync_queue_size": 15,
     }
 
     # This humble build resolves inputs from the canonical remap names, not from

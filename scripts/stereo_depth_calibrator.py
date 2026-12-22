@@ -387,7 +387,7 @@ class StereoDepthCalibratorNode(Node):
         self.declare_parameter("cam_mount_z", 0.255)
         self.declare_parameter("cam_pitch_rad", 0.14)
         self.declare_parameter("min_depth_m", 0.32)
-        self.declare_parameter("max_depth_m", 3.00)
+        self.declare_parameter("max_depth_m", 4.20)
         self.declare_parameter("process_width", 320)
         self.declare_parameter("process_height", 180)
         self.declare_parameter("roi_y_frac", 0.38)
@@ -769,7 +769,7 @@ class StereoDepthCalibratorNode(Node):
             wls_norm = np.where(disp_cur > 1.2, 0.55, 0.0).astype(np.float32)
 
         valid_cur = disp_cur > 1.2
-        eff_max_depth = min(self.max_depth, 2.8) if abs(self.rover_wz) > 0.65 else self.max_depth
+        eff_max_depth = min(self.max_depth, 3.4) if abs(self.rover_wz) > 0.65 else self.max_depth
 
         # Navigation depth & 3D cloud ALWAYS use instantaneous LR-consistent disparity (zero turn-smear)
         depth_nav = np.zeros_like(disp_cur, dtype=np.float32)
@@ -939,7 +939,7 @@ class StereoDepthCalibratorNode(Node):
         if not np.any(keep):
             return
         pts_xyz = np.stack([x_base[keep], y_base[keep], z_base[keep]], axis=-1).astype(np.float32)
-        range_weight = np.clip(np.exp(-np.square(z_cam[keep] / 3.2)), 0.20, 1.0).astype(np.float32)
+        range_weight = np.clip(np.exp(-np.square(z_cam[keep] / 4.2)), 0.20, 1.0).astype(np.float32)
         pts_conf = (conf_sub[keep] * range_weight).astype(np.float32)
 
         # Dynamic RANSAC ground plane subtraction + temporal EMA smoothing
@@ -950,9 +950,10 @@ class StereoDepthCalibratorNode(Node):
 
         h_rel = pts_xyz @ self._plane_normal + self._plane_d
 
-        # Keep obstacles (+8.5cm .. +40cm, excluding tall wall rails/gantry) & craters (<-7.5cm), plus 1-in-2 ground points
-        is_obstacle = ((h_rel > 0.085) & (h_rel <= 0.40)) | (h_rel < -0.075)
-        is_ground = (h_rel >= -0.075) & (h_rel <= 0.085)
+        # Keep obstacles (+8.5cm .. +40cm, excluding tall wall rails/gantry) & ALL crater-bowl points (<-3.8cm
+        # since near-rim occlusion caps visible crater depth at -5..-8cm from 1.2-1.6m), plus 1-in-2 ground points.
+        is_obstacle = ((h_rel > 0.085) & (h_rel <= 0.40)) | (h_rel < -0.038)
+        is_ground = (h_rel >= -0.038) & (h_rel <= 0.085)
         ground_idx = np.flatnonzero(is_ground)[::2]
         obs_idx = np.flatnonzero(is_obstacle)
         sel_idx = np.concatenate([obs_idx, ground_idx])

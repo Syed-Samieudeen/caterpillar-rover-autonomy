@@ -59,15 +59,14 @@ def _fast_line_cost(w_arr, blocked, h, w, a, b):
     return math.hypot(b[0] - a[0], b[1] - a[1]) * total_w / count
 
 
-def plan_route(grid, res, start, goal, unknown_weight=40.0):
-    """Weighted-cost A* followed by cost-preserving, corner-safe string pulling.
+def plan_route(grid, res, start, goal, unknown_weight=40.0, steering_weight=0.35):
+    """Weighted-cost A* (distance + terrain + lunar steering penalty) + corner-safe string pulling.
 
-    No partial route is reported as reaching the goal; no obstacle escape teleport.
-    Costs penalize slow, tight corridors so a wider alternative can be preferable.
-    Unexplored cells (``-1``) are still routable, but carry a high ``unknown_weight``
-    so the search only enters them when no observed corridor exists. Previously the
-    weight was 3.5, which made unknown space *cheaper* than known free terrain and
-    pulled routes straight through unobserved crater interiors.
+    Combines clearance weighting with the steering-change penalty from
+    `lucasnaury/lunar-navigation` (`|dtheta|/pi`), producing straighter, smoother,
+    faster trajectories around craters and rocks with fewer zigzags in loose sand.
+    Unexplored cells (``-1``) carry a high ``unknown_weight`` so the search only
+    enters them when no observed corridor exists.
     """
     grid_arr = np.asarray(grid)
     h, w = grid_arr.shape
@@ -78,9 +77,11 @@ def plan_route(grid, res, start, goal, unknown_weight=40.0):
             return []
     blocked = (grid_arr >= 95).tolist()
     unknown_weight = max(1.0, float(unknown_weight))
+    sw = max(0.0, float(steering_weight))
     w_arr = np.where(grid_arr < 0, unknown_weight, 1.0 + 5.0 * (np.clip(grid_arr, 0, 94).astype(np.float64) / 94.0) ** 2).tolist()
     gx, gy = g
     sqrt2 = math.sqrt(2.0)
+    inv_pi = 1.0 / math.pi
     cardinals = ((1, 0), (-1, 0), (0, 1), (0, -1))
     diagonals = ((1, 1), (1, -1), (-1, 1), (-1, -1))
 
@@ -96,10 +97,13 @@ def plan_route(grid, res, start, goal, unknown_weight=40.0):
         wp = w_arr[py][px]
         row_b = blocked[py]
         row_w = w_arr[py]
+        pp = parent[p]
+        prev_ang = math.atan2(py - pp[1], px - pp[0]) if pp is not None else None
         for dx, dy in cardinals:
             nx, ny = px + dx, py + dy
             if 0 <= nx < w and 0 <= ny < h and not blocked[ny][nx]:
-                nd = d + 0.5 * (wp + w_arr[ny][nx])
+                steer_pen = (sw * abs(angle(math.atan2(dy, dx) - prev_ang)) * inv_pi) if prev_ang is not None else 0.0
+                nd = d + 0.5 * (wp + w_arr[ny][nx]) + steer_pen
                 n = (nx, ny)
                 if nd < dist.get(n, math.inf):
                     dist[n], parent[n] = nd, p
@@ -109,7 +113,8 @@ def plan_route(grid, res, start, goal, unknown_weight=40.0):
             if 0 <= nx < w and 0 <= ny < h:
                 row_nb = blocked[ny]
                 if not row_nb[nx] and not row_b[nx] and not row_nb[px]:
-                    nd = d + 0.25 * sqrt2 * (wp + row_w[nx] + w_arr[ny][px] + w_arr[ny][nx])
+                    steer_pen = (sw * abs(angle(math.atan2(dy, dx) - prev_ang)) * inv_pi) if prev_ang is not None else 0.0
+                    nd = d + 0.25 * sqrt2 * (wp + row_w[nx] + w_arr[ny][px] + w_arr[ny][nx]) + steer_pen
                     n = (nx, ny)
                     if nd < dist.get(n, math.inf):
                         dist[n], parent[n] = nd, p
@@ -136,6 +141,42 @@ def plan_route(grid, res, start, goal, unknown_weight=40.0):
         smooth.append(cells[j])
         i = j
     return [((x + .5) * res, (y + .5) * res) for x, y in smooth]
+
+
+def find_best_frontier(grid, res, rover_xy, goal_xy, max_free_cost=70):
+    """Vectorized goal-directed frontier selector (from Autonomous-Explorer-and-Mapper).
+
+    Returns world (x, y) of the best observed-free cell adjacent to unknown space (-1),
+    biased toward `goal_xy`, or None when no safe frontier exists.
+    """
+    arr = np.asarray(grid)
+    h, w = arr.shape
+    if h < 3 or w < 3:
+        return None
+    free = (arr >= 0) & (arr <= max_free_cost)
+    unk = arr < 0
+    adj_unk = np.zeros((h, w), dtype=bool)
+    adj_unk[1:-1, 1:-1] = (
+        unk[:-2, 1:-1] | unk[2:, 1:-1] | unk[1:-1, :-2] | unk[1:-1, 2:]
+        | unk[:-2, :-2] | unk[:-2, 2:] | unk[2:, :-2] | unk[2:, 2:]
+    )
+    fy, fx = np.nonzero(free & adj_unk)
+    if fy.size == 0:
+        return None
+    wx = (fx + 0.5) * res
+    wy = (fy + 0.5) * res
+    rx, ry = rover_xy
+    gx, gy = goal_xy
+    d_rover = np.hypot(wx - rx, wy - ry)
+    keep = d_rover >= 0.45
+    if not np.any(keep):
+        return None
+    wx, wy, d_rover = wx[keep], wy[keep], d_rover[keep]
+    d_goal = np.hypot(wx - gx, wy - gy)
+    costs = arr[fy[keep], fx[keep]].astype(np.float64)
+    score = d_goal + 0.40 * d_rover + 0.015 * costs
+    bi = int(np.argmin(score))
+    return (float(wx[bi]), float(wy[bi]))
 
 
 class PlanarEKF:

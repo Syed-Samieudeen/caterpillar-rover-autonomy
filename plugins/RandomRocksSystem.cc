@@ -4,6 +4,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -96,16 +97,18 @@ private:
       return;
     }
 
-    // Seed with random_device + high-resolution clock so every launch differs
+    // Seed with random_device + high-resolution clock + PID so every launch differs
     std::random_device rd;
     const auto now = static_cast<uint64_t>(
         std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::mt19937_64 rng(rd() ^ now);
+    const auto pid = static_cast<uint64_t>(getpid());
+    std::mt19937_64 rng(rd() ^ now ^ (pid << 17));
 
     const std::vector<Crater> craters = {
         {3.85, 3.70, 0.24, 0.13, 0.024},
         {4.35, 1.45, 0.23, 0.12, 0.022},
         {6.10, 2.75, 0.22, 0.11, 0.020},
+        {8.15, 2.45, 0.23, 0.12, 0.022},  // Excavation Zone crater
     };
 
     std::vector<std::pair<double, double>> placed;
@@ -194,11 +197,12 @@ private:
       }
     };
 
-    // Obstacle Zone: keep >=0.85m clear of walls, >=1.45m between rocks, >=1.10m clear of craters
-    applyRandomPoses(obstacleRocks, 2.60, 7.00, 0.85, 4.15, 1.45, 1.10);
+    // Obstacle Zone: wide interior randomization including center strip x in [3.0, 5.2]
+    // while keeping >=0.65m wall clearance, >=1.15m between rocks, >=0.80m clear of craters
+    applyRandomPoses(obstacleRocks, 2.50, 7.05, 0.65, 4.35, 1.15, 0.80);
 
-    // Excavation Zone: X in [7.80, 8.65], Y in [0.55, 4.45]
-    applyRandomPoses(excavationRocks, 7.80, 8.65, 0.55, 4.45, 1.10, 0.50);
+    // Excavation Zone: X in [7.80, 8.65], Y in [0.55, 4.45], keep >=0.65m clear of Excavation crater
+    applyRandomPoses(excavationRocks, 7.80, 8.65, 0.55, 4.45, 1.10, 0.65);
 
     this->randomized = true;
   }

@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from route_memory_manager import RouteMemoryManager
 from route_replay_controller import RouteReplayController
 from route_validator import RouteValidator
-from navigation_core import plan_route, line_cost, line_cells
+from navigation_core import find_best_frontier, plan_route, line_cost, line_cells
 from rl_navigator import RLNavigatorPolicy, extract_rl_obs
 
 
@@ -54,13 +54,13 @@ class ThetaStarAdaptiveDwaNode(Node):
 
         self.declare_parameter("spawn_world_x", 1.00)
         self.declare_parameter("spawn_world_y", 3.25)
-        self.declare_parameter("max_linear_speed", 0.85)
-        self.declare_parameter("max_angular_speed", 1.55)
-        self.declare_parameter("max_lin_accel", 2.00)
-        self.declare_parameter("max_ang_accel", 3.60)
+        self.declare_parameter("max_linear_speed", 1.05)
+        self.declare_parameter("max_angular_speed", 1.65)
+        self.declare_parameter("max_lin_accel", 2.40)
+        self.declare_parameter("max_ang_accel", 3.80)
         self.declare_parameter("loose_sand_mode", True)
         # Speed ceiling while any footprint sample lies on unseen ground.
-        self.declare_parameter("unknown_crawl_speed", 0.42)
+        self.declare_parameter("unknown_crawl_speed", 0.52)
         # Cost assigned to unobserved cells in the local DWA. It stays below the
         # lethal threshold (95) so the rover can creep forward into a small unseen
         # band (e.g. ground hidden by the camera nose) instead of spinning in place,
@@ -350,7 +350,7 @@ class ThetaStarAdaptiveDwaNode(Node):
             self._publish_route_status("IDLE", "INVALID", "aborted", now_s)
 
     def _on_gap(self, msg: PointStamped) -> None:
-        self.approved_gap = (msg.point.x, msg.point.y, msg.point.z) if msg.point.z > 90.0 else None
+        self.approved_gap = (msg.point.x, msg.point.y, msg.point.z) if msg.point.z > 95.0 else None
 
     def _on_goal(self, msg: PoseStamped) -> None:
         new_goal = (msg.pose.position.x, msg.pose.position.y)
@@ -545,6 +545,13 @@ class ThetaStarAdaptiveDwaNode(Node):
                 return self._smooth_path([start_xy] + route)
             if len(tried) >= 4:
                 break
+        # Frontier fallback (from Autonomous-Explorer-and-Mapper-ros2-nav2): if the goal is
+        # still behind unmapped space, advance smoothly to the safest goal-directed frontier.
+        frontier_xy = find_best_frontier(planning_grid, res, start_xy, eff_goal)
+        if frontier_xy is not None:
+            f_route = plan_route(planning_grid, res, start_xy, frontier_xy)
+            if f_route:
+                return self._smooth_path(f_route)
         return []
 
     def _smooth_path(self, pts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
@@ -789,8 +796,9 @@ class ThetaStarAdaptiveDwaNode(Node):
             front_ir_danger = min(self.tof_min_fl, self.tof_min_fr) < front_cutoff
             front_tof_danger = front_tof_min < front_cutoff
             front_danger = front_ir_danger or front_tof_danger
-            in_obs_zone = (2.10 < rx < 7.35) and (self.torque_profile != "DIG_HIGH_TORQUE")
-            crater_danger = in_obs_zone and (max(self.crater_max_fl, self.crater_max_fr) > (r_flat + 0.16))
+            # Downward-ToF crater lip guard active in BOTH Obstacle Zone and Excavation Zone (including digging).
+            in_crater_zone = rx > 2.10
+            crater_danger = in_crater_zone and (max(self.crater_max_fl, self.crater_max_fr) > (r_flat + 0.15))
             if front_danger or crater_danger:
                 # Only reverse if rear hopper space & rear ToF aren't blocked
                 rev_v = -0.16 if self._rear_clear(rx, ry, ryaw) else 0.0
@@ -853,7 +861,7 @@ class ThetaStarAdaptiveDwaNode(Node):
         dual_clear_corridor = (
             dual_active
             and gap_info is not None
-            and gap_info[2] > 90.0
+            and gap_info[2] > 95.0
             and front_tof_min >= 1.10
         )
         replay_ctrl = getattr(self, "replay_ctrl", None)
@@ -862,11 +870,18 @@ class ThetaStarAdaptiveDwaNode(Node):
             and getattr(replay_ctrl, "active", False)
             and getattr(replay_ctrl, "last_val_status", "") in ("VALID", "PARTIALLY_VALID")
         )
+        # Cost-regulated velocity scaling (from lunabot_ros RegulatedPurePursuitController):
+        # smoothly shed speed near high-cost rock/crater rims, hold full speed on clear sand.
         v_cap = eff_speed_limit
+        if max_cost_ahead >= 55:
+            cost_scale = max(0.36, 1.0 - 0.64 * ((min(94.0, float(max_cost_ahead)) - 55.0) / 39.0))
+            if replay_valid:
+                cost_scale = min(1.0, cost_scale + 0.10)
+            v_cap = min(v_cap, eff_speed_limit * cost_scale)
         if max_cost_ahead >= 88:
             v_cap = min(v_cap, 0.46 if replay_valid else 0.38)
         elif max_cost_ahead >= (78 if dual_clear_corridor else 68):
-            v_cap = min(v_cap, 0.60 if replay_valid else 0.54)
+            v_cap = min(v_cap, 0.62 if replay_valid else 0.56)
         if front_tof_min < 0.85:
             tof_cap = 0.32 + (eff_speed_limit - 0.32) * max(0.0, min(1.0, (front_tof_min - 0.32) / 0.53))
             v_cap = min(v_cap, tof_cap)
@@ -1041,13 +1056,13 @@ class ThetaStarAdaptiveDwaNode(Node):
         if gap is not None:
             gx_g, gy_g, conf_g = gap
             gap_d = math.hypot(gx_g - rx, gy_g - ry)
-            if 0.45 <= gap_d <= 2.80 and conf_g > 90.0:
+            if 0.45 <= gap_d <= 3.60 and conf_g > 95.0:
                 gap_brg = math.atan2(gy_g - ry, gx_g - rx)
                 goal_brg = math.atan2(ty - ry, tx - rx)
-                if abs(normalize_angle(gap_brg - goal_brg)) < math.radians(42.0):
+                if abs(normalize_angle(gap_brg - goal_brg)) < math.radians(45.0):
                     gap_heading = np.abs(np.arctan2(np.sin(gap_brg - pyaw), np.cos(gap_brg - pyaw)))
-                    eff_heading = 0.35 * end_heading + 0.65 * gap_heading
-                    tof_bias += 0.65 * (np.hypot(gx_g - rx, gy_g - ry) - np.hypot(gx_g - px, gy_g - py))
+                    eff_heading = 0.25 * end_heading + 0.75 * gap_heading
+                    tof_bias += 0.90 * (np.hypot(gx_g - rx, gy_g - ry) - np.hypot(gx_g - px, gy_g - py))
 
         rl_bias = np.zeros_like(w_flat)
         rl_pol = getattr(self, "rl_policy", None)
@@ -1063,13 +1078,21 @@ class ThetaStarAdaptiveDwaNode(Node):
                 float(getattr(self, "slip_ratio", 0.0)),
                 max_speed=max(0.15, float(eff_speed_limit)),
                 max_omega=max(0.30, float(self.max_hw_omega)),
-                sensor_range_m=2.60,
+                sensor_range_m=4.00,
             )
-            rl_v, rl_w = rl_pol.predict_vw(rl_obs, min(float(v_cap), float(eff_speed_limit)), float(self.max_hw_omega))
+            if hasattr(rl_pol, "predict_with_confidence"):
+                rl_v, rl_w, rl_conf = rl_pol.predict_with_confidence(
+                    rl_obs, min(float(v_cap), float(eff_speed_limit)), float(self.max_hw_omega)
+                )
+            else:
+                rl_v, rl_w = rl_pol.predict_vw(rl_obs, min(float(v_cap), float(eff_speed_limit)), float(self.max_hw_omega))
+                rl_conf = 90.0
             rl_v = min(float(v_cap), max(0.0, rl_v))
             v_diff = np.abs(v_flat - rl_v) / max(0.15, float(eff_speed_limit))
             w_diff = np.abs(w_flat - rl_w) / max(0.30, float(self.max_hw_omega))
-            rl_bias = -1.25 * v_diff - 1.55 * w_diff
+            # Scale predictive influence by inter-model agreement (stronger when ensemble agrees >95%)
+            conf_w = 1.15 if rl_conf > 95.0 else max(0.45, rl_conf / 100.0)
+            rl_bias = conf_w * (-1.25 * v_diff - 1.55 * w_diff)
 
         scores = (
             -2.8 * rem_dist
@@ -1347,9 +1370,31 @@ class ThetaStarAdaptiveDwaNode(Node):
         if min(self.tof_min_fl, self.tof_min_fr, tof_fl, tof_fr) < 0.24:
             return self._adaptive_dwa(target_xy)
 
+        # Hard downward-ToF crater lip escape DURING active excavation (never drop into Excavation crater!)
+        eff_crater_pitch = max(0.10, 0.2094 + self.rover_pitch)
+        r_flat = 0.140 / math.sin(eff_crater_pitch)
+        crater_fl = float(getattr(self, "crater_max_fl", 0.22))
+        crater_fr = float(getattr(self, "crater_max_fr", 0.22))
+        if max(crater_fl, crater_fr) > (r_flat + 0.14):
+            rev_v = -0.16 if self._rear_clear(rx, ry, ryaw) else 0.0
+            turn_w = -1.25 if crater_fl > crater_fr else 1.25
+            v, w = self._ramp_cmd(rev_v, turn_w)
+            cmd.linear.x, cmd.angular.z = v, w
+            return cmd
+
         brg = math.atan2(ty - ry, tx - rx)
         yaw_err = normalize_angle(brg - ryaw)
         start_thresh = 99 if self._point_cost(rx, ry) >= 95 else 95
+
+        # Full-width costmap lookahead so Excavation Zone craters & rocks divert smoothly to DWA
+        # instead of driving straight into a crater rim while the conveyor is plunged.
+        cos_h, sin_h = math.cos(ryaw), math.sin(ryaw)
+        for d_fwd in (0.30, 0.50, 0.70, 0.90, 1.10):
+            for lat in (-0.28, -0.14, 0.0, 0.14, 0.28):
+                px = rx + d_fwd * cos_h - lat * sin_h
+                py = ry + d_fwd * sin_h + lat * cos_h
+                if self._point_cost(px, py) >= 85:
+                    return self._adaptive_dwa(target_xy, speed_override=min(self.speed_limit, 0.24))
 
         if abs(yaw_err) > 0.35:
             turn_w = max(-1.20, min(1.20, 2.2 * yaw_err))
@@ -1458,32 +1503,30 @@ class ThetaStarAdaptiveDwaNode(Node):
         self.route_status_pub.publish(msg)
 
     def _path_is_blocked(self, pts: List[Tuple[float, float]], rx: float, ry: float) -> bool:
-        """Check segments up to 4.0 m ahead for lethal blocks or close obstacle encroachment."""
+        """Check only the remaining forward path for genuinely lethal cells (>= 95).
+
+        Soft clearance skirts (80..94) are passable — replanning on them caused constant
+        mid-run route thrashing and wasted time.
+        """
         if len(pts) < 2 or self.costmap is None or self.grid_np is None:
             return False
         res = self.costmap.info.resolution
         h, w = self.grid_np.shape
         grid = self.grid_np
-        near_high_cost = 0
-        for i in range(len(pts) - 1):
+        near_i = min(range(len(pts)), key=lambda k: math.hypot(pts[k][0] - rx, pts[k][1] - ry))
+        start_i = min(len(pts) - 2, max(0, near_i))
+        for i in range(start_i, len(pts) - 1):
             ax, ay = pts[i]
             bx, by = pts[i + 1]
-            seg_d = min(math.hypot(ax - rx, ay - ry), math.hypot(bx - rx, by - ry))
-            if seg_d > 4.0:
+            if min(math.hypot(ax - rx, ay - ry), math.hypot(bx - rx, by - ry)) > 3.8:
                 continue
             c0 = (max(0, min(w - 1, int(ax / res))), max(0, min(h - 1, int(ay / res))))
             c1 = (max(0, min(w - 1, int(bx / res))), max(0, min(h - 1, int(by / res))))
             for cx, cy in line_cells(c0, c1):
                 if not (0 <= cx < w and 0 <= cy < h):
                     return True
-                val = int(grid[cy, cx])
-                if val >= 95:
+                if int(grid[cy, cx]) >= 95:
                     return True
-                cell_d = math.hypot((cx + 0.5) * res - rx, (cy + 0.5) * res - ry)
-                if 0.65 <= cell_d <= 3.5 and val >= 80:
-                    near_high_cost += 1
-                    if near_high_cost >= 2:
-                        return True
         return False
 
     @staticmethod
@@ -1637,8 +1680,8 @@ class ThetaStarAdaptiveDwaNode(Node):
         if self.torque_profile == "PRESCAN_SWEEP" and self.speed_limit >= 0.05:
             tgt_yaw = self.goal_yaw if getattr(self, "goal_yaw", None) is not None else self.rover_world[2]
             yaw_err = normalize_angle(tgt_yaw - self.rover_world[2])
-            # Cap at 0.52 rad/s (< 0.65 stereo blur guard) so full 3.0m depth stays sharp throughout the sweep.
-            w_cmd = 0.0 if abs(yaw_err) < 0.03 else max(-0.52, min(0.52, 1.8 * yaw_err))
+            # Cap at 0.58 rad/s (< 0.65 stereo blur guard) for fast, sharp ~4.2m panoramic scan.
+            w_cmd = 0.0 if abs(yaw_err) < 0.03 else max(-0.58, min(0.58, 2.0 * yaw_err))
             _, w = self._ramp_cmd(0.0, w_cmd)
             cmd = Twist()
             cmd.linear.x = 0.0
@@ -1808,9 +1851,9 @@ class ThetaStarAdaptiveDwaNode(Node):
             if self._cached_path:
                 _, _, cte_prev = self._polyline_lookahead(self._cached_path, rx, ry, 0.8)
             must_replan = len(self._cached_path) < 2 or path_blocked or goal_moved or cte_prev > 0.70
-            # Trust the upfront pre-scanned global path while clear; check every 6.0s instead of replanning constantly.
-            periodic_check = (not must_replan) and (self._plan_tick % 60 == 0)
-            plan_cooldown = (not goal_moved) and ((now_s - getattr(self, "_last_plan_s", -10.0)) < 0.60)
+            # Trust a clear, passable path smoothly; only check periodically every 10.0s for major shortcuts.
+            periodic_check = (not must_replan) and (self._plan_tick % 100 == 0)
+            plan_cooldown = (not goal_moved) and ((now_s - getattr(self, "_last_plan_s", -10.0)) < 1.00)
             failed_goal_same = (
                 self._failed_plan_goal is not None
                 and math.hypot(gx - self._failed_plan_goal[0], gy - self._failed_plan_goal[1]) <= 0.25
@@ -1839,7 +1882,7 @@ class ThetaStarAdaptiveDwaNode(Node):
                     cand_cost = sum(line_cost(self.grid_np, _wc(a), _wc(b)) for a, b in zip(cand_path, cand_path[1:]))
                     c_la, _, _ = self._polyline_lookahead(cand_path, rx, ry, 0.95)
                     c_err = abs(normalize_angle(math.atan2(c_la[1] - ry, c_la[0] - rx) - ryaw))
-                    accept_cand = (cand_cost < 0.72 * max(0.5, cur_cost)) and (c_err < math.radians(65.0))
+                    accept_cand = (cand_cost < 0.65 * max(0.5, cur_cost)) and (c_err < math.radians(65.0))
                 if accept_cand and cand_path:
                     self._cached_path = cand_path
                     self._cached_plan_goal = (gx, gy)
@@ -1858,7 +1901,9 @@ class ThetaStarAdaptiveDwaNode(Node):
                 speed_override = min(self.speed_limit, 0.28)
             else:
                 self._publish_path_msg(path_pts, self.path_pub)
-                lookahead = 1.30 if self.actual_vx > 0.42 else 0.95
+                # Velocity-scaled lookahead (from lunabot_ros RegulatedPurePursuitController):
+                # tight turns when slow, super-smooth fast tracking at 1.05 m/s.
+                lookahead = max(0.75, min(1.55, abs(self.actual_vx) * 1.45))
                 target, wp_idx, _ = self._polyline_lookahead(path_pts, rx, ry, lookahead)
             if (now_s - self._last_route_status_s) >= 0.50 and self._active_segment_cfg is not None:
                 self._last_route_status_s = now_s

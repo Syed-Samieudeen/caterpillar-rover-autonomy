@@ -38,7 +38,7 @@ class GapConfidenceEvaluatorNode(Node):
     ROVER_WIDTH_M = 0.430
     SIDE_MARGIN_M = 0.145
     MIN_PASS_WIDTH_M = ROVER_WIDTH_M + 2.0 * SIDE_MARGIN_M  # 0.720 m comfortable gap
-    CONFIDENCE_THRESHOLD = 85.0
+    CONFIDENCE_THRESHOLD = 95.0
     BASELINE_M = 0.250
     CAM_X = 0.370
     CAM_Y = 0.125
@@ -128,11 +128,11 @@ class GapConfidenceEvaluatorNode(Node):
             tr["observations"] = tr.get("observations", 1) + 1
             smoothed = 0.45 * raw_conf + 0.55 * tr["conf"]
             if tr["observations"] < min_obs_gate:
-                smoothed = min(smoothed, 89.0)
+                smoothed = min(smoothed, 93.0)
             tr["x"], tr["y"], tr["conf"], tr["t"] = gx, gy, smoothed, now_s
         else:
             # Start new wide gap slightly conservatively until confirmed across 2+ frames
-            smoothed = min(raw_conf, 89.0)
+            smoothed = min(raw_conf, 93.0)
             self._tracks.append({"x": gx, "y": gy, "conf": smoothed, "t": now_s})
 
         return min(99.8, smoothed)

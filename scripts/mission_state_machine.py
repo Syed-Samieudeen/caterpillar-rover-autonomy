@@ -718,7 +718,8 @@ class MissionStateMachineNode(Node):
         # terrain layers have been observed; the hard-coded list stays as a fallback.
         if self.enable_mission_ai and self.state == "EXCAVATE_HIGH_TORQUE" and self._dig_plan is None:
             self._dig_plan = self.supervisor.plan_dig(
-                (rx, ry), self.dig_duration_sec, min(self.max_speed, 0.21)
+                (rx, ry), self.dig_duration_sec, min(self.max_speed, 0.21),
+                costmap_np=self.costmap_np, costmap_res=self.costmap_res,
             )
             self.get_logger().info(
                 f"[MISSION AI] Dig plan: {self._dig_plan.pattern}, {self._dig_plan.lane_count} lanes, "
@@ -728,9 +729,10 @@ class MissionStateMachineNode(Node):
         if self._dig_plan is not None and self._dig_plan.waypoints:
             dig_wps_raw = list(self._dig_plan.waypoints)
         elif self.cycle % 2 == 1:
-            dig_wps_raw = [(7.82, 4.18), (8.18, 4.18), (8.18, 0.90), (8.52, 0.90), (8.52, 4.18), (7.82, 0.90)]
+            # Stay strictly in crater-free north & south Excavation Zone pockets
+            dig_wps_raw = [(7.62, 4.18), (8.52, 4.18), (8.52, 3.25), (7.62, 3.25), (7.62, 1.65), (8.52, 1.65), (8.52, 0.85), (7.62, 0.85)]
         else:
-            dig_wps_raw = [(7.98, 4.18), (8.34, 4.18), (8.34, 0.90), (8.62, 0.90), (8.62, 4.18), (7.98, 0.90)]
+            dig_wps_raw = [(7.68, 4.12), (8.56, 4.12), (8.56, 3.32), (7.68, 3.32), (7.68, 1.58), (8.56, 1.58), (8.56, 0.88), (7.68, 0.88)]
         dig_wps = []
         for wx_r, wy_r in dig_wps_raw:
             wp = self._safe_goal(wx_r, wy_r)
@@ -766,16 +768,16 @@ class MissionStateMachineNode(Node):
                     # Wait briefly for initial stereo depth frames before sweeping
                     self._send_command(rx, ry, 0.0, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
                 elif self._prescan_stage < 5 and state_elapsed < 11.5:
-                    # Startup panoramic Obstacle-Zone pre-scan (+28° left -> -38° right -> 0° center)
-                    # with short stationary dwells so stereo depth at 3.0m confirms all boulders & craters
-                    # BEFORE planning the global path and driving.
+                    # Startup panoramic Obstacle-Zone pre-scan (+34° left -> -42° right -> 0° center)
+                    # with 0.50s stationary dwells so stereo depth at 4.2m / crater range 3.5m confirms
+                    # all boulders & craters BEFORE planning the global path and driving.
                     if self._prescan_base_yaw is None:
                         self._prescan_base_yaw = self.rover_yaw
                         self.get_logger().info(
-                            "[PRESCAN] Starting panoramic 3.0m Obstacle-Zone sweep (+28 deg / -38 deg / 0 deg) before path planning."
+                            "[PRESCAN] Starting panoramic 4.2m Obstacle-Zone sweep (+34 deg / -42 deg / 0 deg) before path planning."
                         )
-                    yaw_left = self._prescan_base_yaw + math.radians(28.0)
-                    yaw_right = self._prescan_base_yaw - math.radians(38.0)
+                    yaw_left = self._prescan_base_yaw + math.radians(34.0)
+                    yaw_right = self._prescan_base_yaw - math.radians(42.0)
                     yaw_center = self._prescan_base_yaw
 
                     def _yaw_err(target_y: float) -> float:
@@ -788,7 +790,7 @@ class MissionStateMachineNode(Node):
                             self._prescan_dwell_t0_s = now_s
                     elif self._prescan_stage == 1:
                         self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_left)
-                        if self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.40:
+                        if self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.50:
                             self._prescan_stage = 2
                     elif self._prescan_stage == 2:
                         self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_right)
@@ -797,7 +799,7 @@ class MissionStateMachineNode(Node):
                             self._prescan_dwell_t0_s = now_s
                     elif self._prescan_stage == 3:
                         self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_right)
-                        if self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.40:
+                        if self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.50:
                             self._prescan_stage = 4
                     elif self._prescan_stage == 4:
                         self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_center)
@@ -858,7 +860,8 @@ class MissionStateMachineNode(Node):
             cur_dig_wp = dig_wps[self.dig_stage % len(dig_wps)]
             rem_dig_s = max(0.0, self.dig_duration_sec - state_elapsed)
             leg_stalled = (leg_elapsed >= 4.0 and leg_prog < 0.12)
-            if math.hypot(cur_dig_wp[0] - rx, cur_dig_wp[1] - ry) < 0.35 or leg_elapsed >= 19.0 or leg_stalled:
+            leg_blocked = self._line_max_cost((rx, ry), cur_dig_wp) >= 85
+            if math.hypot(cur_dig_wp[0] - rx, cur_dig_wp[1] - ry) < 0.35 or leg_elapsed >= 19.0 or leg_stalled or leg_blocked:
                 if self.enable_mission_ai and self.dig_stage % 2 == 1:
                     # Finished the far end of a lane: record how productive it was.
                     self.supervisor.after_lane(cur_dig_wp[0], self._lane_fill_kg)

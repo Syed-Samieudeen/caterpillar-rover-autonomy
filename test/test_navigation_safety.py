@@ -522,16 +522,19 @@ class ProductionSafetyTests(unittest.TestCase):
     def test_approved_gap_guides_dwa_through_open_corridor(self):
         grid = np.zeros((100, 180), np.int8)
         obj = controller(grid, pose=(1.0, 2.0, 0.0))
-        # Direct corridor at y=2.0 has moderate rock fringe; approved >90% gap sits slightly left at (2.1, 2.55)
+        # Direct corridor at y=2.0 has moderate rock fringe; approved >95% gap sits slightly left at (2.1, 2.55)
         grid[36:44, 38:52] = 70
-        obj.approved_gap = (2.1, 2.55, 95.0)
+        obj.approved_gap = (2.1, 2.55, 96.5)
         cmd = obj._adaptive_dwa((3.2, 2.0))
         self.assertGreater(cmd.linear.x, 0.10)
         self.assertGreater(cmd.angular.z, 0.05)
 
     def test_straight_line_dig_and_no_excavation_craters(self):
         from generate_arena_meshes import sand_height
-        self.assertGreater(sand_height(8.15, 2.40), 0.27)
+        # Excavation Zone now intentionally includes a crater at (8.15, 2.45), while north/south lanes stay flat.
+        self.assertLess(sand_height(8.15, 2.45), 0.20)
+        self.assertGreater(sand_height(8.15, 3.60), 0.27)
+        self.assertGreater(sand_height(8.15, 1.10), 0.27)
         self.assertLess(sand_height(3.85, 3.70), 0.20)
 
         grid = np.zeros((100, 180), np.int8)
@@ -544,6 +547,129 @@ class ProductionSafetyTests(unittest.TestCase):
         cmd = obj._straight_line_dig_cmd((8.18, 0.90))
         self.assertGreater(cmd.linear.x, 0.18)
         self.assertLess(abs(cmd.angular.z), 0.05)
+
+    def test_two_stage_cosine_crater_and_excavation_avoidance(self):
+        import cv2
+        shape = (100, 180)
+        # Helper to paint a cosine-bowl crater at (cx, cy) with given max depth
+        def make_mapper(cx, cy, diam, depth, excl=False, clean_exc=False):
+            yy, xx = np.mgrid[0:100, 0:180]
+            wx = (xx + 0.5) * 0.05
+            wy = (yy + 0.5) * 0.05
+            dist = np.hypot(wx - cx, wy - cy)
+            r = diam * 0.5
+            bowl = np.where(dist < r, -depth * 0.5 * (1.0 + np.cos(math.pi * dist / r)), 0.0).astype(np.float32)
+            hits = np.where(bowl < -0.038, 5, 0).astype(np.int32)
+            m = SimpleNamespace(
+                RES_M=0.05, nx=180, ny=100,
+                ema_z=bowl,
+                crater_hits=hits,
+                crater_total_hits=hits.copy(),
+                crater_latched=np.zeros(shape, bool),
+                crater_last_s=np.full(shape, 10.0, np.float32),
+                crater_latch_ttl_s=25.0,
+                crater_persist_hits=30,
+                crater_hits_min=3,
+                crater_support_min=3,
+                crater_min_cells=6,
+                crater_max_cells=220,
+                crater_min_extent_m=0.14,
+                crater_max_extent_m=0.90,
+                crater_max_aspect=2.50,
+                crater_min_fill=0.30,
+                camera_crater_vote_d=0.038,
+                camera_crater_peak_d=0.058,
+                exclude_competition_crater_zones=excl,
+                clean_excavation_zone=clean_exc,
+                enforce_bounds=True,
+                _wall_cells=8,
+                log_odds=np.zeros(shape, np.float32),
+                observed=np.ones(shape, bool),
+                plane_slope=np.zeros(shape, np.float32),
+                rover_world=(1.0, 3.25, 0.0),
+                _k_hard=cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                _k_crater=cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)),
+                _k_danger=cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)),
+                last_cloud_stamp=None,
+                last_tof_stamp=None,
+                _cloud_fresh=True,
+                camera_degraded=False,
+                terrain_pub=SimpleNamespace(get_subscription_count=lambda: 0),
+                get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10_000_000_000)),
+            )
+            m._detect_craters_from_map = MethodType(ObstacleGapMapperNode._detect_craters_from_map, m)
+            m._clean_excavation_mask = MethodType(ObstacleGapMapperNode._clean_excavation_mask, m)
+            m._build_inflated_costmap = MethodType(ObstacleGapMapperNode._build_inflated_costmap, m)
+            return m
+
+        # 1) Real 12cm crater in Excavation Zone latches & turns into lethal costmap cells
+        m_real = make_mapper(8.15, 2.45, 0.46, 0.12, excl=False, clean_exc=False)
+        m_real._detect_craters_from_map()
+        self.assertTrue(bool(m_real.crater_latched[49, 163]))
+        cmap = m_real._build_inflated_costmap([], np.zeros(shape, np.uint8))
+        arr = np.array(cmap.data, dtype=np.int8).reshape(shape)
+        self.assertEqual(int(arr[49, 163]), 100)
+
+        # 2) Occluded-depth real crater visible at 1.2m (-6.6cm) MUST latch
+        m_far = make_mapper(6.10, 2.75, 0.44, 0.066, excl=False, clean_exc=False)
+        m_far._detect_craters_from_map()
+        self.assertTrue(bool(m_far.crater_latched[55, 122]))
+
+        # 3) Shallow 4.5cm ripple (deeper than max arena ripple -2.5cm) must NOT latch as a crater
+        m_shallow = make_mapper(4.50, 2.50, 0.46, 0.045, excl=False, clean_exc=False)
+        m_shallow._detect_craters_from_map()
+        self.assertFalse(bool(np.any(m_shallow.crater_latched)))
+
+        # 4) _path_is_blocked ignores soft passable skirts (85) but catches lethal blocks (100)
+        p_grid = np.zeros(shape, np.int8)
+        p_grid[60:66, 60:70] = 85
+        p_obj = controller(p_grid, pose=(2.0, 3.15, 0.0))
+        p_obj._path_is_blocked = MethodType(ThetaStarAdaptiveDwaNode._path_is_blocked, p_obj)
+        self.assertFalse(p_obj._path_is_blocked([(2.0, 3.15), (4.5, 3.15)], 2.0, 3.15))
+        p_grid[62:64, 64:66] = 100
+        self.assertTrue(p_obj._path_is_blocked([(2.0, 3.15), (4.5, 3.15)], 2.0, 3.15))
+
+        # 3) _straight_line_dig_cmd diverts to DWA when a crater sits ahead in Excavation Zone
+        grid = np.zeros(shape, np.int8)
+        grid[55:65, 158:168] = 100  # lethal crater ahead of (8.15, 3.60) facing south
+        obj = controller(grid, pose=(8.15, 3.60, -0.5 * math.pi))
+        obj.torque_profile = 'DIG_HIGH_TORQUE'
+        obj.speed_limit = 0.21
+        dwa_called = {'v': False}
+        def fake_dwa(target_xy, speed_override=None):
+            dwa_called['v'] = True
+            return None
+        obj._adaptive_dwa = fake_dwa
+        obj._straight_line_dig_cmd = MethodType(ThetaStarAdaptiveDwaNode._straight_line_dig_cmd, obj)
+        obj._straight_line_dig_cmd((8.15, 0.90))
+        self.assertTrue(dwa_called['v'])
+
+        # 4) Downward-ToF crater lip escape triggers DURING active digging even on empty costmap
+        grid_empty = np.zeros(shape, np.int8)
+        obj_tof = controller(grid_empty, pose=(8.15, 3.00, -0.5 * math.pi))
+        obj_tof.torque_profile = 'DIG_HIGH_TORQUE'
+        obj_tof.speed_limit = 0.21
+        obj_tof.crater_max_fl = 1.25  # drop-off beyond flat-sand slant (~0.67m)
+        obj_tof.crater_max_fr = 0.67
+        obj_tof._rear_clear = lambda rx, ry, ryaw: True
+        obj_tof._straight_line_dig_cmd = MethodType(ThetaStarAdaptiveDwaNode._straight_line_dig_cmd, obj_tof)
+        esc = obj_tof._straight_line_dig_cmd((8.15, 0.90))
+        self.assertLess(esc.linear.x, 0.0)
+        self.assertLess(esc.angular.z, -0.1)
+
+        # 5) CoveragePlanner splits dig lanes strictly clear of Excavation Zone crater (8.15, 2.45)
+        from mission_ai_supervisor import CoveragePlanner, SandMap, SupervisorConfig
+        cfg = SupervisorConfig()
+        cmap_exc = np.zeros(shape, np.int8)
+        cmap_exc[41:58, 155:172] = 100  # crater + halo centered at (8.15, 2.45)
+        plan = CoveragePlanner(cfg).plan(SandMap(cfg), (7.65, 3.60), 30.0, 0.21, costmap_np=cmap_exc, costmap_res=0.05)
+        self.assertGreater(len(plan.waypoints), 0)
+        for (xa, ya), (xb, yb) in zip(plan.waypoints[0::2], plan.waypoints[1::2]):
+            if abs(xa - xb) < 0.05:
+                ys = np.linspace(min(ya, yb), max(ya, yb), 20)
+                ix = int(xa / 0.05)
+                for yv in ys:
+                    self.assertLess(int(cmap_exc[int(yv / 0.05), ix]), 85)
 
     def test_simultaneous_camera_and_tof_consensus_confirms_rock(self):
         from sensor_msgs.msg import LaserScan, PointCloud2, PointField
@@ -937,9 +1063,11 @@ class ProductionSafetyTests(unittest.TestCase):
         sharp = [(1.0, 1.0), (3.5, 1.0), (3.5, 4.0)]
         sm = ThetaStarAdaptiveDwaNode._smooth_path(obj, sharp)
         self.assertGreater(len(sm), len(sharp))
-        # High-cost ridge (>= 82) across current path segment triggers early advance replan
+        # Soft passable skirt (84) keeps current path stable; lethal cells (>= 95) trigger immediate replan.
         grid[20, 60] = 84
         grid[20, 61] = 84
+        self.assertFalse(ThetaStarAdaptiveDwaNode._path_is_blocked(obj, [(1.0, 1.02), (4.5, 1.02)], 1.0, 1.02))
+        grid[20, 60] = 98
         self.assertTrue(ThetaStarAdaptiveDwaNode._path_is_blocked(obj, [(1.0, 1.02), (4.5, 1.02)], 1.0, 1.02))
 
 

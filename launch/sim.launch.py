@@ -54,6 +54,9 @@ def generate_launch_description():
     rtabmap_detection_rate = LaunchConfiguration("rtabmap_detection_rate")
     rtabmap_range_max = LaunchConfiguration("rtabmap_range_max")
     scan_range_m = LaunchConfiguration("scan_range_m")
+    crater_range_m = LaunchConfiguration("crater_range_m")
+    exclude_competition_crater_zones = LaunchConfiguration("exclude_competition_crater_zones")
+    clean_excavation_zone = LaunchConfiguration("clean_excavation_zone")
 
     robot_description = ParameterValue(
         Command(["xacro ", xacro_file, " rover_name:=", rover_name]),
@@ -143,6 +146,9 @@ def generate_launch_description():
             "use_sim_time": use_sim_time,
             "enable_slam_fusion": ParameterValue(enable_slam_fusion, value_type=bool),
             "max_scan_range_m": ParameterValue(scan_range_m, value_type=float),
+            "crater_range_m": ParameterValue(crater_range_m, value_type=float),
+            "exclude_competition_crater_zones": ParameterValue(exclude_competition_crater_zones, value_type=bool),
+            "clean_excavation_zone": ParameterValue(clean_excavation_zone, value_type=bool),
         }],
         output="screen",
     )
@@ -209,7 +215,7 @@ def generate_launch_description():
             DeclareLaunchArgument("rviz", default_value="true"),
             DeclareLaunchArgument("use_ground_truth", default_value="false"),
             DeclareLaunchArgument("simulate_camera_failure", default_value="false"),
-            DeclareLaunchArgument("max_speed", default_value="0.85"),
+            DeclareLaunchArgument("max_speed", default_value="1.05"),
             DeclareLaunchArgument("berm_rel_x", default_value="1.00"),
             DeclareLaunchArgument("berm_rel_y", default_value="4.25"),
             DeclareLaunchArgument("deadline_sec", default_value="600.0"),
@@ -230,7 +236,10 @@ def generate_launch_description():
             DeclareLaunchArgument("compute_threads", default_value="2"),
             DeclareLaunchArgument("rtabmap_detection_rate", default_value="2.0"),
             DeclareLaunchArgument("rtabmap_range_max", default_value="4.5"),
-            DeclareLaunchArgument("scan_range_m", default_value="3.00"),
+            DeclareLaunchArgument("scan_range_m", default_value="4.20"),
+            DeclareLaunchArgument("crater_range_m", default_value="3.50"),
+            DeclareLaunchArgument("exclude_competition_crater_zones", default_value="false"),
+            DeclareLaunchArgument("clean_excavation_zone", default_value="false"),
             SetEnvironmentVariable("IGN_IP", "127.0.0.1"),
             SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"),
             SetEnvironmentVariable("OMP_NUM_THREADS", compute_threads),

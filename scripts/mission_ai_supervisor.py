@@ -299,6 +299,8 @@ class CoveragePlanner:
         budget_s: float,
         dig_speed_mps: float,
         min_lanes: int = 2,
+        costmap_np: Optional[np.ndarray] = None,
+        costmap_res: float = 0.05,
     ) -> DigPlan:
         y0 = self.cfg.excav_y[0] + self.cfg.lane_margin_m
         y1 = self.cfg.excav_y[1] - self.cfg.lane_margin_m
@@ -306,13 +308,70 @@ class CoveragePlanner:
         speed = max(0.05, float(dig_speed_mps))
         time_per_lane = lane_len / speed
         xs = self.lane_positions()
+
+        def _seg_clear(x_val: float, ya: float, yb: float) -> bool:
+            if costmap_np is None:
+                return True
+            ch, cw = costmap_np.shape
+            steps = max(4, int(math.ceil(abs(yb - ya) / max(0.02, costmap_res))))
+            ix = max(0, min(cw - 1, int(x_val / costmap_res)))
+            for k in range(steps + 1):
+                yy = ya + (yb - ya) * (k / steps)
+                iy = max(0, min(ch - 1, int(yy / costmap_res)))
+                if int(costmap_np[iy, ix]) >= 85:
+                    return False
+            return True
+
+        def _safe_sub_segments(x_val: float) -> List[Tuple[float, float]]:
+            """Split a lane around any crater/obstacle cell (>=85) so digging never enters craters."""
+            if costmap_np is None:
+                return [(y0, y1)]
+            ch, cw = costmap_np.shape
+            ix = max(0, min(cw - 1, int(x_val / costmap_res)))
+            step = max(0.05, costmap_res)
+            ys = np.arange(y0, y1 + 1e-4, step)
+            segs: List[Tuple[float, float]] = []
+            seg_start: Optional[float] = None
+            prev_y = float(ys[0])
+            for yv in ys:
+                iy = max(0, min(ch - 1, int(float(yv) / costmap_res)))
+                # Require clearance across rover half-width (±0.15 m) so side wheels stay off the rim
+                blocked = False
+                for dx_l in (-0.15, 0.0, 0.15):
+                    ixl = max(0, min(cw - 1, int((x_val + dx_l) / costmap_res)))
+                    if int(costmap_np[iy, ixl]) >= 85:
+                        blocked = True
+                        break
+                if not blocked:
+                    if seg_start is None:
+                        seg_start = float(yv)
+                else:
+                    if seg_start is not None and (prev_y - seg_start) >= 0.55:
+                        segs.append((seg_start, prev_y))
+                    seg_start = None
+                prev_y = float(yv)
+            if seg_start is not None and (prev_y - seg_start) >= 0.55:
+                segs.append((seg_start, prev_y))
+            return segs
+
         stats = []
         for idx, x in enumerate(xs):
-            score = sand.lane_yield(x, y0, y1)
-            stats.append({"x": x, "score": score, "idx": idx})
+            segs = _safe_sub_segments(x)
+            if not segs:
+                continue
+            for ya, yb in segs:
+                score = sand.lane_yield(x, ya, yb) * ((yb - ya) / lane_len)
+                stats.append({"x": x, "y0": ya, "y1": yb, "score": score, "idx": idx})
+        if not stats:
+            # All full-span lanes touch a hazard; pick safest edge lane
+            for idx, x in enumerate(xs):
+                if _seg_clear(x, y0, y1):
+                    stats.append({"x": x, "y0": y0, "y1": y1, "score": sand.lane_yield(x, y0, y1), "idx": idx})
+        if not stats:
+            return DigPlan([], "BOUSTROPHEDON", 0, 0.0, 0.0, "no crater-free lane found in costmap")
         ranked = sorted(stats, key=lambda s: s["score"], reverse=True)
 
-        max_lanes = max(min_lanes, int(math.floor(max(0.0, budget_s) / max(0.1, time_per_lane))))
+        max_lanes = max(min_lanes, int(math.floor(max(0.0, budget_s) / max(0.1, time_per_lane * 0.5))))
         selected = ranked[: max(1, min(len(ranked), max_lanes))]
         if len(selected) < min_lanes:
             selected = ranked[: min(len(ranked), min_lanes)]
@@ -321,27 +380,26 @@ class CoveragePlanner:
         remaining = list(selected)
         route: List[Tuple[float, float]] = []
         cur = (float(start_xy[0]), float(start_xy[1]))
-        up = True
         while remaining:
             best = None
             best_cost = 1e18
             for lane in remaining:
                 for direction_up in (True, False):
-                    end_y = y1 if direction_up else y0
+                    end_y = lane["y1"] if direction_up else lane["y0"]
                     cost = math.hypot(lane["x"] - cur[0], end_y - cur[1]) - 0.35 * lane["score"]
                     if cost < best_cost:
                         best_cost = cost
                         best = (lane, direction_up)
             lane, direction_up = best
             remaining.remove(lane)
-            near_y, far_y = (y0, y1) if direction_up else (y1, y0)
+            near_y, far_y = (lane["y0"], lane["y1"]) if direction_up else (lane["y1"], lane["y0"])
             route.append((lane["x"], near_y))
             route.append((lane["x"], far_y))
             cur = (lane["x"], far_y)
 
         # Expected mass: swath * distance * depth * density * capture, capped by hopper.
-        total_len = lane_len * len(selected)
-        mean_depth = float(np.mean([sand.depth_at(l["x"], 0.5 * (y0 + y1)) for l in selected]))
+        total_len = sum(abs(l["y1"] - l["y0"]) for l in selected)
+        mean_depth = float(np.mean([sand.depth_at(l["x"], 0.5 * (l["y0"] + l["y1"])) for l in selected]))
         expected = (self.cfg.bucket_width_m * total_len * mean_depth
                     * self.cfg.sand_bulk_density_kg_m3 * self.cfg.capture_efficiency)
         expected = min(self.cfg.hopper_kg, max(0.0, expected))
@@ -605,8 +663,13 @@ class MissionSupervisor:
         start_xy: Tuple[float, float],
         budget_s: float,
         dig_speed_mps: float,
+        costmap_np: Optional[np.ndarray] = None,
+        costmap_res: float = 0.05,
     ) -> DigPlan:
-        plan = self.coverage.plan(self.soil, start_xy, budget_s, dig_speed_mps)
+        plan = self.coverage.plan(
+            self.soil, start_xy, budget_s, dig_speed_mps,
+            costmap_np=costmap_np, costmap_res=costmap_res,
+        )
         self.note(f"dig plan: {plan.pattern}, {plan.lane_count} lanes, ~{plan.expected_kg:.1f}kg ({plan.reason})")
         return plan
 

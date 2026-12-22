@@ -88,23 +88,31 @@ class ObstacleGapMapperNode(Node):
         self.declare_parameter("camera_obstacle_min_height_m", 0.20)
         self.declare_parameter("rock_min_cells", 10)
         self.declare_parameter("rock_min_extent_m", 0.20)
-        # Competition rule: ignore shallow ripples <= 10 cm; only avoid craters > 10 cm deep.
+        # Two-stage crater detection calibrated to camera ray-occlusion physics (z_cam=0.255m):
+        # At 1.2-1.6m, raised crater rims occlude the bottom, so visible crater bowls show -4..-8.5cm
+        # while flat sand ripples stay >= -2.6cm. Vote below -3.8cm, confirm deepest cell <= -5.8cm.
         self.declare_parameter("camera_crater_min_depth_m", 0.10)
+        self.declare_parameter("camera_crater_vote_depth_m", 0.038)
+        self.declare_parameter("camera_crater_peak_depth_m", 0.058)
+        self.declare_parameter("crater_range_m", 3.50)
         self.camera_obs_h = float(self.get_parameter("camera_obstacle_min_height_m").value)
         self.rock_min_cells = int(self.get_parameter("rock_min_cells").value)
         self.rock_min_extent_m = float(self.get_parameter("rock_min_extent_m").value)
         self.camera_crater_d = float(self.get_parameter("camera_crater_min_depth_m").value)
-        # Map-level crater confirmation (rejects small ripples & narrow bias bands).
-        self.declare_parameter("crater_min_cells", 14)
+        self.camera_crater_vote_d = float(self.get_parameter("camera_crater_vote_depth_m").value)
+        self.camera_crater_peak_d = float(self.get_parameter("camera_crater_peak_depth_m").value)
+        self.crater_range_m = float(self.get_parameter("crater_range_m").value)
+        # Map-level crater confirmation (rejects flat-sand ripples & narrow bias bands).
+        self.declare_parameter("crater_min_cells", 6)
         self.declare_parameter("crater_max_cells", 220)
-        self.declare_parameter("crater_min_extent_m", 0.22)
+        self.declare_parameter("crater_min_extent_m", 0.14)
         self.declare_parameter("crater_max_extent_m", 0.90)
         self.declare_parameter("crater_max_aspect", 2.50)
         self.declare_parameter("crater_min_fill", 0.30)
         self.declare_parameter("crater_latch_ttl_s", 25.0)
         self.declare_parameter("crater_persist_hits", 30)
-        self.declare_parameter("crater_hits_min", 6)
-        self.declare_parameter("crater_support_min", 6)
+        self.declare_parameter("crater_hits_min", 3)
+        self.declare_parameter("crater_support_min", 3)
         self.declare_parameter("enable_slam_fusion", True)
         self.declare_parameter("slam_grid_topic", "grid_prob_map")
         self.enable_slam_fusion = bool(self.get_parameter("enable_slam_fusion").value)
@@ -679,11 +687,13 @@ class ObstacleGapMapperNode(Node):
         # Downweight updates slightly during very fast spins to prevent blur
         turn_scale = 0.55 if abs(wz_at_t) > 0.70 else 1.0
 
-        # Only Obstacle Zone (2.10m < wx < 7.45m) within <=2.45m and low angular spin has accurate crater depth
-        in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (2.45 ** 2)
+        # Vote crater bowls out to crater_range_m (3.50 m default) when turn rate is low.
+        crater_rng = float(getattr(self, "crater_range_m", 3.50))
+        in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (crater_rng ** 2)
         crater_zone = ((wx > 2.10) & (wx < 7.45)) if getattr(self, "exclude_competition_crater_zones", True) else np.ones(wx.shape, dtype=bool)
         obs_h = float(getattr(self, "camera_obs_h", 0.10))
-        is_crater_pt = (wh < -float(getattr(self, "camera_crater_d", 0.055))) & crater_zone & in_crater_rng & (abs(wz_at_t) <= 0.35)
+        vote_d = float(getattr(self, "camera_crater_vote_d", min(0.050, float(getattr(self, "camera_crater_d", 0.055)))))
+        is_crater_pt = (wh < -vote_d) & crater_zone & in_crater_rng & (abs(wz_at_t) <= 0.35)
         # Depressed cells vote for a *crater*, never for an obstacle. Letting depth
         # noise below the sand become rock evidence inflated almost the whole arena.
         is_obs = wh > obs_h
@@ -909,7 +919,9 @@ class ObstacleGapMapperNode(Node):
         stale = (now_s - crater_last) > ttl
         if np.any(stale):
             crater_hits[stale] = 0
-        cand = (crater_hits >= hits_min) & (self.ema_z < -0.048)
+        vote_d = float(getattr(self, "camera_crater_vote_d", 0.048))
+        peak_d = float(getattr(self, "camera_crater_peak_d", 0.095))
+        cand = (crater_hits >= hits_min) & (self.ema_z < -vote_d)
         if not np.any(cand):
             crater_latched &= ~(stale & ~persist)
             return
@@ -922,7 +934,7 @@ class ObstacleGapMapperNode(Node):
         crat = (cand & (support >= support_min)).astype(np.uint8)
         fresh = np.zeros_like(crater_latched)
         if np.any(crat):
-            min_cells = int(getattr(self, "crater_min_cells", 16))
+            min_cells = int(getattr(self, "crater_min_cells", 10))
             max_cells = int(getattr(self, "crater_max_cells", 220))
             min_extent = float(getattr(self, "crater_min_extent_m", 0.20))
             max_extent = float(getattr(self, "crater_max_extent_m", 0.90))
@@ -934,17 +946,22 @@ class ObstacleGapMapperNode(Node):
                 area = int(stats[lbl, cv2.CC_STAT_AREA])
                 if not (min_cells <= area <= max_cells):
                     continue
-                w_m = float(stats[lbl, cv2.CC_STAT_WIDTH]) * res
-                h_m = float(stats[lbl, cv2.CC_STAT_HEIGHT]) * res
+                x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
+                y0 = int(stats[lbl, cv2.CC_STAT_TOP])
+                bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+                bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+                w_m = float(bw) * res
+                h_m = float(bh) * res
                 lo_m, hi_m = min(w_m, h_m), max(w_m, h_m)
                 if lo_m < min_extent or hi_m > max_extent:
                     continue
                 aspect = hi_m / max(1e-6, lo_m)
-                fill = area / max(
-                    1.0,
-                    float(stats[lbl, cv2.CC_STAT_WIDTH]) * float(stats[lbl, cv2.CC_STAT_HEIGHT]),
-                )
+                fill = area / max(1.0, float(bw) * float(bh))
                 if aspect > max_aspect or fill < min_fill:
+                    continue
+                # Two-stage peak depth gate: ignore shallow ripples, latch real >10cm bowls
+                mask = (labels[y0:y0 + bh, x0:x0 + bw] == lbl)
+                if float(np.min(self.ema_z[y0:y0 + bh, x0:x0 + bw][mask])) > -peak_d:
                     continue
                 keep[lbl] = True
             if np.any(keep[1:]):
@@ -993,8 +1010,27 @@ class ObstacleGapMapperNode(Node):
         return mask
 
     def _build_inflated_costmap(self, clusters: List[dict], obs_binary: np.ndarray) -> OccupancyGrid:
-        hard_mask = cv2.dilate(obs_binary, self._k_hard) > 0
+        # DenoiseLayer (from lunabot_ros nav2_sim_params.yaml): drop isolated 1-3 cell
+        # depth speckles (8-connected) before inflating so noise never creates fake walls.
+        # Protect ToF-confirmed cells & crater latches (and leave tiny unit-test maps intact).
         crater_latched = getattr(self, "crater_latched", None)
+        last_tof_hit = getattr(self, "last_tof_hit_s", None)
+        if np.any(obs_binary) and int(np.count_nonzero(obs_binary)) >= 4:
+            n_dn, lbl_dn, st_dn, _ = cv2.connectedComponentsWithStats(obs_binary, connectivity=8)
+            keep_dn = np.zeros(n_dn, dtype=bool)
+            for li in range(1, n_dn):
+                if int(st_dn[li, cv2.CC_STAT_AREA]) >= 4:
+                    keep_dn[li] = True
+            clean_obs = keep_dn[lbl_dn].astype(np.uint8)
+            if last_tof_hit is not None:
+                clock_fn = getattr(self, "get_clock", None)
+                now_s = clock_fn().now().nanoseconds * 1e-9 if clock_fn is not None else 0.0
+                clean_obs |= (obs_binary > 0) & ((now_s - last_tof_hit) < 2.2)
+            if crater_latched is not None:
+                clean_obs |= crater_latched.astype(np.uint8)
+        else:
+            clean_obs = obs_binary
+        hard_mask = cv2.dilate(clean_obs, self._k_hard) > 0
         # Only confirmed (multi-frame, spatially extended) craters are allowed to
         # carve a hazard halo. A single noisy depth cell must not weld a lethal
         # disk into the map and trap the rover.

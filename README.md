@@ -15,8 +15,12 @@ python3 scripts/start_autonomous_sim.py 2>&1 | tee /tmp/rover-simulation.log
 Gazebo, RViz, perception, localization, mapping, planning and the mission executive
 start together. Ctrl+C stops the run. Use `--no-rviz` or `--headless` as needed.
 The launch uses current source files; a `colcon build` is not required for this path.
-Only start one simulation at a time. Saved-route replay is now opt-in with
-`--enable-route-memory`; the default replans from the live map, including the return.
+Only start one simulation at a time. Defaults are tuned for a laptop and a 600 s,
+4-cycle mission (`--max-cycles 4 --deadline-sec 600`): full 640x360 stereo, route
+memory/replay enabled, and RTAB-Map RGB-D SLAM launched when installed with its
+`/grid_prob_map` fused into the obstacle mapper. Use `--compute-profile i3` for the
+rover mini-PC, `--disable-route-memory` to replan every cycle, or `--disable-rtabmap`
+for SLAM-off fallback.
 
 ## Phone dashboard
 

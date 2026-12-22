@@ -63,7 +63,10 @@ def generate_launch_description() -> LaunchDescription:
         "subscribe_rgb": True,
         "subscribe_scan": False,
         "approx_sync": True,
+        "topic_queue_size": 20,
         "sync_queue_size": 15,
+        "wait_for_transform": 0.5,
+        "tf_tolerance": 0.25,
     }
 
     # This humble build resolves inputs from the canonical remap names, not from
@@ -84,7 +87,7 @@ def generate_launch_description() -> LaunchDescription:
         "--Mem/IncrementalMemory", "true",
         "--Grid/FromDepth", "true",
         "--Grid/CellSize", "0.05",
-        "--Grid/MaxGroundHeight", "0.12",
+        "--Grid/MaxGroundHeight", "0.18",
         "--Grid/MaxObstacleHeight", "1.50",
         "--Grid/ClusterRadius", "0.14",
         "--Grid/MinClusterSize", "16",

@@ -66,7 +66,12 @@ class RouteValidator:
     def _sample_terrain(
         terrain_layers: Optional[np.ndarray], res_m: float, x: float, y: float
     ) -> Tuple[bool, float, float, float, bool]:
-        """Returns (observed, elev_m, slope_pct, roughness_m, crater_flag)."""
+        """Returns (observed, elev_m, slope_pct, roughness_m, crater_flag).
+
+        A 3x3 neighbourhood median suppresses single-cell stereo depth noise in
+        the 2.5D slope/roughness layer while still reporting a crater when the
+        latched negative-obstacle flag is present in the local patch.
+        """
         if terrain_layers is None or terrain_layers.shape[0] < 4:
             return False, 0.0, 0.0, 0.0, False
         _, h, w = terrain_layers.shape
@@ -74,13 +79,21 @@ class RouteValidator:
         iy = math.floor(y / res_m)
         if not (0 <= ix < w and 0 <= iy < h):
             return False, 0.0, 100.0, 0.2, False
-        obs = int(terrain_layers[0, iy, ix]) > 0
-        elev_m = (int(terrain_layers[1, iy, ix]) - 128) * 0.005
-        slope_pct = float(terrain_layers[2, iy, ix])
-        ch3 = int(terrain_layers[3, iy, ix])
-        crater_flag = bool(ch3 & 0x80)
-        rough_m = float(ch3 & 0x7F) * 0.002
-        return obs, elev_m, slope_pct, rough_m, crater_flag
+        x0, x1 = max(0, ix - 1), min(w, ix + 2)
+        y0, y1 = max(0, iy - 1), min(h, iy + 2)
+        patch = terrain_layers[:, y0:y1, x0:x1].reshape(4, -1)
+        center_obs = int(terrain_layers[0, iy, ix]) > 0
+        obs_mask = patch[0] > 0
+        n_obs = int(np.count_nonzero(obs_mask))
+        if n_obs == 0 or (not center_obs and n_obs < 4):
+            return False, 0.0, 0.0, 0.0, False
+        elev_m = float(np.median((patch[1][obs_mask].astype(np.float32) - 128.0) * 0.005))
+        slope_pct = float(np.median(patch[2][obs_mask].astype(np.float32)))
+        ch3_vals = patch[3][obs_mask].astype(np.int32)
+        rough_m = float(np.median(ch3_vals & 0x7F)) * 0.002
+        crater_count = int(np.count_nonzero(ch3_vals & 0x80))
+        crater_flag = bool(int(terrain_layers[3, iy, ix]) & 0x80) or crater_count >= 2
+        return True, elev_m, slope_pct, rough_m, crater_flag
 
     def validate_route(
         self,
@@ -121,11 +134,14 @@ class RouteValidator:
             return RouteValidationResult(status="INVALID", reason=f"goal_changed:{end_d:.2f}m")
 
         # 2. Payload-dependent thresholds (Section 10: loaded rover needs stricter margins without false-blocking sand ripples)
+        # Stereo plane-fit slope saturates on loose sand (recorded traversable paths show
+        # isolated 50-80% cells), so reject only a sustained neighbourhood-median extreme.
         is_loaded = (payload_state == "loaded")
         hard_cost_thresh = 93 if is_loaded else 95
-        max_slope_pct = 30.0 if is_loaded else 38.0
-        max_rough_m = 0.050 if is_loaded else 0.065
-        max_crater_elev_m = -0.042
+        max_slope_pct = 75.0 if is_loaded else 85.0
+        max_rough_m = 0.100 if is_loaded else 0.120
+        max_crater_elev_m = -0.060
+        bad_streak_needed = 3
 
         wp_blocked_reason: List[Optional[str]] = [None] * len(waypoints)
         wp_clearances: List[float] = [0.45] * len(waypoints)
@@ -149,6 +165,9 @@ class RouteValidator:
             seg_reason: Optional[str] = None
             seg_obs = False
             seg_tclass = "unknown"
+            streak_crater = 0
+            streak_slope = 0
+            streak_rough = 0
 
             for s in range(n_sub + 1):
                 u = float(s) / float(n_sub)
@@ -173,22 +192,32 @@ class RouteValidator:
 
                 if obs:
                     seg_obs = True
-                    if crater_flag or elev_m < max_crater_elev_m:
+                    is_crater = bool(crater_flag or elev_m < max_crater_elev_m)
+                    streak_crater = streak_crater + 1 if is_crater else 0
+                    streak_slope = streak_slope + 1 if slope_pct > max_slope_pct else 0
+                    streak_rough = streak_rough + 1 if rough_m > max_rough_m else 0
+                    if streak_crater >= bad_streak_needed:
                         seg_reason = "crater_negative_obstacle"
                         seg_tclass = "crater_edge"
                         break
-                    if slope_pct > max_slope_pct:
+                    if streak_slope >= bad_streak_needed:
                         seg_reason = f"excess_slope:{slope_pct:.1f}%"
                         seg_tclass = "slope"
                         break
-                    if rough_m > max_rough_m:
+                    if streak_rough >= bad_streak_needed:
                         seg_reason = f"excess_roughness:{rough_m:.3f}m"
                         seg_tclass = "rough"
                         break
-                    if slope_pct > 14.0 or rough_m > 0.025:
-                        seg_tclass = "uneven_sand"
+                    if is_crater:
+                        seg_tclass = "crater_edge"
+                    elif slope_pct > max_slope_pct or rough_m > max_rough_m:
+                        seg_tclass = "slope" if slope_pct > max_slope_pct else "rough"
+                    elif slope_pct > 14.0 or rough_m > 0.025:
+                        seg_tclass = "uneven_sand" if seg_tclass != "crater_edge" else seg_tclass
                     elif seg_tclass == "unknown":
                         seg_tclass = "flat_sand"
+                else:
+                    streak_crater = streak_slope = streak_rough = 0
 
             # Convert ESDF+trav cost (0..94) to conservative clearance proxy above inflated hull
             clr_m = max(0.02, (82.0 - min(82.0, float(worst_cost))) / 82.0 * 0.45)

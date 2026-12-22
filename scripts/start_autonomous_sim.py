@@ -114,7 +114,7 @@ def main() -> None:
     parser.add_argument("--deadline-sec", type=float, default=600.0, help="Run deadline seconds (600 Prelims / 900 Finale)")
     parser.add_argument("--dig-duration-sec", type=float, default=30.0, help="Excavation digging duration seconds (default 30.0)")
     parser.add_argument("--dump-duration-sec", type=float, default=20.0, help="Oval berm construction dump duration seconds (default 20.0)")
-    parser.add_argument("--max-cycles", type=int, default=2, help="Cycles to execute (0 = continuous until deadline)")
+    parser.add_argument("--max-cycles", type=int, default=4, help="Cycles to execute (default 4 for the 600s mission; 0 = continuous until deadline)")
     parser.add_argument("--scan-aruco-lock", action="store_true", help="Rotate in Starting Zone until ArUco lock before launch")
     parser.add_argument("--enable-route-memory", action="store_true", help="Store Cycle 1 path and reuse it on Cycle 2+ (default enabled)")
     parser.add_argument("--disable-route-memory", action="store_true", help="Disable Cycle 2+ saved-route reuse (always replan every cycle)")
@@ -129,8 +129,9 @@ def main() -> None:
     parser.add_argument("--dashboard-no-camera", action="store_true", help="Serve the dashboard without an MJPEG camera feed")
     parser.add_argument("--dashboard-no-beacon", action="store_true", help="Disable UDP auto-discovery beacon")
     parser.add_argument(
-        "--compute-profile", choices=("i3", "i5"), default="i5",
-        help="Vision/SLAM budget. 'i5' (default) uses 640x360 @12fps, 3 OpenCV threads and WLS; "
+        "--compute-profile", choices=("laptop", "i5", "i3"), default="laptop",
+        help="Vision/SLAM budget. 'laptop' (default) uses 640x360 @12fps, 4 OpenCV threads, "
+             "WLS and 10 Hz RTAB-Map; 'i5' uses a reduced 448x256 profile; "
              "'i3' keeps the rover mini-PC profile 320x180 @8fps, 1 thread, no WLS.",
     )
     args = parser.parse_args()
@@ -142,9 +143,12 @@ def main() -> None:
 
     env = os.environ.copy()
     _load_ros_humble_env(env)
-    # Vision/RTAB-Map budget per machine. The rover mini-PC is an i3; a dev box with
-    # an i5 can afford more pixels, WLS filtering and parallel OpenCV.
+    # Vision/RTAB-Map budget per machine. The rover mini-PC is an i3; the
+    # developer laptop has abundant CPU/RAM and can run full 640x360 stereo,
+    # WLS filtering, parallel OpenCV and 10 Hz RTAB-Map SLAM fusion.
     profiles = {
+        "laptop": {"width": 640, "height": 360, "fps": 12.0, "cv_threads": 4,
+                   "wls": "true", "env_threads": 4, "rtab_rate": 10.0, "range_max": 4.5},
         "i3": {"width": 320, "height": 180, "fps": 8.0, "cv_threads": 1,
                "wls": "false", "env_threads": 1, "rtab_rate": 5.0, "range_max": 2.6},
         "i5": {"width": 448, "height": 256, "fps": 10.0, "cv_threads": 2,
@@ -267,7 +271,9 @@ def main() -> None:
             "-p", f"calibration_file:={calib_file}",
             "-p", f"auto_aruco_lock:={'true' if args.scan_aruco_lock else 'false'}",
         ]),
-        ("obstacle_gap_mapper.py", ["-p", "enable_slam_fusion:=false"]),
+        ("obstacle_gap_mapper.py", [
+            "-p", f"enable_slam_fusion:={'false' if args.disable_rtabmap else 'true'}",
+        ]),
         ("gap_confidence_evaluator.py", []),
         ("theta_star_adaptive_dwa_planner.py", [
             "-p", f"max_linear_speed:={args.max_speed}",
@@ -326,7 +332,12 @@ def main() -> None:
                 f"range_max:={profile['range_max']}",
             ], required=False)
 
-    print("Autonomous 2-cycle stereo simulation running. Press Ctrl+C to stop.")
+    cyc_txt = f"{args.max_cycles}-cycle" if args.max_cycles > 0 else "continuous"
+    print(
+        f"Autonomous {cyc_txt} stereo simulation running "
+        f"(profile={args.compute_profile}, SLAM fusion={'off' if args.disable_rtabmap else 'on'}). "
+        "Press Ctrl+C to stop."
+    )
     try:
         while True:
             exited = [

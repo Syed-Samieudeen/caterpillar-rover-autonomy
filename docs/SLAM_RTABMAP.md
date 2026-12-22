@@ -1,8 +1,12 @@
-# RTAB-Map stereo SLAM (opt-in)
+# RTAB-Map stereo SLAM (default-on mapping + obstacle fusion)
 
-Status: **validated in simulation (Phase 1, mapping only).** RTAB-Map runs in
-RGB-D mode against the OV9281 stereo pipeline, builds a persistent map, and does
-not publish TF, so the planar EKF keeps owning `world -> odom -> base_footprint`.
+Status: **validated in simulation and enabled by default when installed.**
+RTAB-Map runs in RGB-D mode against the OV9281 stereo pipeline, builds a persistent
+map, and does not publish TF, so the planar EKF keeps owning
+`world -> odom -> base_footprint`. In Cycle 1 (Phase 1 mapping) RTAB-Map's
+`/grid_prob_map` is consumed by `obstacle_gap_mapper.py` (`enable_slam_fusion`,
+default true) as a persistent loop-closed obstacle/free-space memory fused into the
+live 2.5D log-odds map; the EKF remains the sole pose owner.
 
 Validated on the sim rover: node stays alive, `~/.ros/rover_rtabmap.db` grows
 (24 MB after a few minutes), `/info` and `/grid_prob_map` publish, the grid
@@ -29,7 +33,7 @@ against that same rectified frame:
 
 | Topic | Type | Notes |
 |---|---|---|
-| `stereo/left_rect` | `sensor_msgs/Image` (mono8) | rectified, process resolution (640×360 on i5, 320×180 on i3) |
+| `stereo/left_rect` | `sensor_msgs/Image` (mono8) | rectified, process resolution (640×360 on laptop/i5, 320×180 on i3) |
 | `stereo/depth_image` | `sensor_msgs/Image` (16UC1) | millimetres, aligned to `left_rect`, 0 = invalid |
 | `stereo/left_rect/camera_info` | `sensor_msgs/CameraInfo` | intrinsics scaled to process resolution |
 | `odom` | `nav_msgs/Odometry` | raw wheel odometry, `odom` frame |
@@ -39,14 +43,18 @@ That is a valid RGB-D bundle, so RTAB-Map is configured with
 rectified image is not published, so stereo-pair mode is not available without a
 calibrator change.
 
-## Phase 1 — mapping only (default, safe)
+## Phase 1 — mapping + obstacle-map fusion (default, safe)
 
 ```bash
-# beside an already running sim (start_autonomous_sim.py)
-ros2 launch rover_sim slam_rtabmap.launch.py use_sim_time:=true
+# start everything (starts RTAB-Map automatically when installed)
+python3 scripts/start_autonomous_sim.py
 
-# or let the sim launcher start it
+# explicitly force/disable RTAB-Map or its mapper fusion
 python3 scripts/start_autonomous_sim.py --enable-rtabmap
+python3 scripts/start_autonomous_sim.py --disable-rtabmap
+
+# beside an already running sim
+ros2 launch rover_sim slam_rtabmap.launch.py use_sim_time:=true
 
 # on the physical rover
 ros2 launch rover_sim real_rover.launch.py enable_rtabmap:=true
@@ -57,7 +65,22 @@ What this does:
 - consumes `stereo/left_rect` + `stereo/depth_image` + `stereo/left_rect/camera_info` + `odom`
 - builds a persistent map in RTAB-Map's own `map` frame
 - **does not publish TF** (`publish_tf:=false`), so the existing planar EKF keeps
-  owning `world -> odom -> base_footprint` and nothing downstream changes
+  owning `world -> odom -> base_footprint`
+- `obstacle_gap_mapper.py` subscribes to `/grid_prob_map` (`enable_slam_fusion:=true`),
+  filters tiny speckle clusters, and fuses loop-closed obstacle/free-space evidence
+  into its log-odds map in `world` coordinates (origin offset by the spawn pose).
+  Stale (>2 s), out-of-order or unexpected-frame SLAM grids are rejected. Fusion
+  telemetry (`grids_fused`, `cells_fused`, `rejected_stale`, `age_s`) is included in
+  `/stereo/gap_candidates`. Use `--disable-rtabmap` (or
+  `enable_slam_fusion:=false`) to fall back to live-only stereo/ToF mapping.
+
+Compute profiles in `start_autonomous_sim.py`:
+
+| Profile | Stereo | OpenCV threads | WLS | RTAB-Map rate | Range |
+|---|---|---|---|---|---|
+| `laptop` (default) | 640x360 @12 fps | 4 | on | 10 Hz | 4.5 m |
+| `i5` | 448x256 @10 fps | 2 | on | 6 Hz | 2.6 m |
+| `i3` (mini-PC) | 320x180 @8 fps | 1 | off | 5 Hz | 2.6 m |
 
 Inspect (this humble build publishes the RTAB-Map outputs at the node's **root**
 namespace, not under `/rtabmap/`):
@@ -122,9 +145,8 @@ Recommended order: 1 → validate on hardware → 2 if global drift remains a pr
 - Depth is narrow-FOV (stereo pair, 250 mm baseline), 640×360 on the i5 profile
   (320×180 on i3), useful to ~2.8–4.5 m. Loop closure is weak in a 9×5 m arena;
   expect few closures per lap.
-- `Rtabmap/DetectionRate` defaults to 5 Hz (the i5 profile may raise it to 10 Hz)
-  and the launcher limits OpenCV threads, so the CPU stays responsive. Raise only
-  after measuring.
+- `Rtabmap/DetectionRate` is 10 Hz on the `laptop` profile (6 Hz `i5`, 5 Hz `i3`)
+  and the launcher budgets OpenCV threads per profile, so the CPU stays responsive.
 - With `publish_tf:=false`, RTAB-Map may log that it is not publishing `map->odom`
   when graph optimisation is enabled. That is expected in Phase 1.
 - The Gazebo `ros_gz_bridge` stamps IMU messages with the scoped sensor frame
@@ -143,6 +165,6 @@ Recommended order: 1 → validate on hardware → 2 if global drift remains a pr
 | File | Purpose |
 |---|---|
 | `launch/slam_rtabmap.launch.py` | guarded, opt-in RTAB-Map node (RGB-D mode, no TF) |
-| `launch/sim.launch.py` | `enable_rtabmap:=false` include |
-| `launch/real_rover.launch.py` | `enable_rtabmap:=false` include |
-| `scripts/start_autonomous_sim.py` | `--enable-rtabmap` spawns the launch file (non-fatal if absent) |
+| `launch/sim.launch.py` | `enable_rtabmap`/`enable_slam_fusion` args (default true) |
+| `launch/real_rover.launch.py` | `enable_rtabmap:=false` include by default |
+| `scripts/start_autonomous_sim.py` | spawns RTAB-Map by default (non-fatal if absent); `--disable-rtabmap` turns it and mapper fusion off |

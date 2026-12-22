@@ -33,12 +33,12 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 
 class GapConfidenceEvaluatorNode(Node):
-    """Scores candidate gaps (>90% gate) with spatial tracking and renders debug overlay."""
+    """Scores candidate gaps (>85% gate) with spatial tracking and renders debug overlay."""
 
-    ROVER_WIDTH_M = 0.630
-    SIDE_MARGIN_M = 0.165
-    MIN_PASS_WIDTH_M = ROVER_WIDTH_M + 2.0 * SIDE_MARGIN_M  # 0.680 m
-    CONFIDENCE_THRESHOLD = 90.0
+    ROVER_WIDTH_M = 0.430
+    SIDE_MARGIN_M = 0.145
+    MIN_PASS_WIDTH_M = ROVER_WIDTH_M + 2.0 * SIDE_MARGIN_M  # 0.720 m comfortable gap
+    CONFIDENCE_THRESHOLD = 85.0
     BASELINE_M = 0.250
     CAM_X = 0.370
     CAM_Y = 0.125

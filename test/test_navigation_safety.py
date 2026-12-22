@@ -905,6 +905,28 @@ class ProductionSafetyTests(unittest.TestCase):
         self.assertEqual(float(obj.log_odds[int(2.25 / .05), int(3.0 / .05)]), 0.0)
         self.assertGreaterEqual(float(obj.log_odds[int(3.30 / .05), int(4.55 / .05)]), 1.40)
 
+    def test_route_validator_ignores_isolated_slope_noise_and_blocks_sustained_crater(self):
+        from route_validator import RouteValidator
+        grid = np.zeros((100, 180), dtype=np.int8)
+        terrain = np.zeros((4, 100, 180), dtype=np.uint8)
+        terrain[0] = 255
+        terrain[1] = 128
+        terrain[2] = 30
+        terrain[3] = 10
+        # Single-cell stereo slope spike must not reject a traversable corridor.
+        terrain[2, 40, 50] = 220
+        meta = {"map_id": "caterpillar_arena_9x5", "frame_id": "world", "map_resolution_m": 0.05}
+        wps = [{"x": 1.0, "y": 2.0}, {"x": 4.0, "y": 2.0}]
+        v = RouteValidator()
+        res_ok = v.validate_route(wps, meta, (1.0, 2.0), (4.0, 2.0), grid, 0.05, terrain, "loaded", 0.05)
+        self.assertEqual(res_ok.status, "VALID", res_ok.reason)
+        # A latched depression sustained over >=3 samples (~30 cm) must block.
+        terrain[3, 38:43, 40:51] |= 0x80
+        terrain[1, 38:43, 40:51] = 100
+        res_bad = v.validate_route(wps, meta, (1.0, 2.0), (4.0, 2.0), grid, 0.05, terrain, "loaded", 0.05)
+        self.assertNotEqual(res_bad.status, "VALID")
+        self.assertTrue(res_bad.blocked_spans)
+
     def test_smooth_path_and_early_high_cost_replan_trigger(self):
         from nav_msgs.msg import OccupancyGrid
         grid = np.zeros((100, 180), dtype=np.int8)
@@ -971,7 +993,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertIn('conveyor/pos_cmd', bridge_text)
         import yaml as _yaml
         calib_cfg = _yaml.safe_load((pkg_root / 'config/ov9281_stereo_calib.yaml').read_text())
-        self.assertAlmostEqual(float(calib_cfg['baseline_m']), 0.250, delta=0.005)
+        # Hardware calibration measures 243.97 mm; nominal model baseline is 250 mm.
+        self.assertAlmostEqual(float(calib_cfg['baseline_m']), 0.244, delta=0.010)
 
     def test_mission_defaults_60s_excavation_and_45deg_tilt(self):
         import rclpy

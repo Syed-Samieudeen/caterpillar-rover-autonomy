@@ -72,12 +72,10 @@ class ObstacleGapMapperNode(Node):
 
         self.declare_parameter("spawn_world_x", 1.00)
         self.declare_parameter("spawn_world_y", 3.25)
-        self.declare_parameter("max_scan_range_m", 2.60)
+        self.declare_parameter("max_scan_range_m", 3.00)
         self.declare_parameter("clear_free_space", True)
         self.declare_parameter("enforce_arena_bounds", True)
-        # Inflation is minimum rover-center clearance from an occupied cell. Keep a
-        # clear safety bubble so the rover never brushes a rock even when the path
-        # is greedy; the soft ESDF cost below pushes it toward the corridor centre.
+        # Inflation is minimum rover-center clearance from an occupied cell.
         self.declare_parameter("rock_inflation_m", 0.37)
         self.declare_parameter("crater_inflation_m", 0.42)
         # Extra repulsion ring beyond the hard crater inflation. Anything still
@@ -86,14 +84,12 @@ class ObstacleGapMapperNode(Node):
         self.declare_parameter("crater_danger_m", 0.45)
         self.crater_danger_m = float(self.get_parameter("crater_danger_m").value)
         self.declare_parameter("wall_margin_m", 0.38)
-        # Stereo depth noise & tiny pebbles (<12cm) are ignored; real boulders are 22-30cm tall
-        # and >=26cm wide (ToF still catches any >14cm tall rock reliably).
-        self.declare_parameter("camera_obstacle_min_height_m", 0.13)
+        # Competition rule: ignore small stones <= 20 cm; only avoid stones > 20 cm tall/wide.
+        self.declare_parameter("camera_obstacle_min_height_m", 0.20)
         self.declare_parameter("rock_min_cells", 10)
-        self.declare_parameter("rock_min_extent_m", 0.18)
-        # Likewise a crater must be clearly deeper and wider than sand ripples
-        # (real craters are 44-50 cm across, 10-14 cm deep).
-        self.declare_parameter("camera_crater_min_depth_m", 0.082)
+        self.declare_parameter("rock_min_extent_m", 0.20)
+        # Competition rule: ignore shallow ripples <= 10 cm; only avoid craters > 10 cm deep.
+        self.declare_parameter("camera_crater_min_depth_m", 0.10)
         self.camera_obs_h = float(self.get_parameter("camera_obstacle_min_height_m").value)
         self.rock_min_cells = int(self.get_parameter("rock_min_cells").value)
         self.rock_min_extent_m = float(self.get_parameter("rock_min_extent_m").value)
@@ -194,6 +190,10 @@ class ObstacleGapMapperNode(Node):
         self.create_subscription(LaserScan, "tof/rear_right", lambda m: self._on_tof(m, -0.288, -0.158, 0.134, math.pi, 2.00, "rear_right"), 10)
         self._front_ground_s = {"front_left": -1e9, "front_right": -1e9}
         self.last_slam_rx_s: float = -100.0
+        self.last_slam_stamp_s: float = -100.0
+        self.slam_grid_count: int = 0
+        self.slam_fused_cells: int = 0
+        self.slam_rejected_stale: int = 0
         if self.enable_slam_fusion:
             self.create_subscription(OccupancyGrid, self.slam_grid_topic, self._on_slam_grid, 3)
 
@@ -679,8 +679,8 @@ class ObstacleGapMapperNode(Node):
         # Downweight updates slightly during very fast spins to prevent blur
         turn_scale = 0.55 if abs(wz_at_t) > 0.70 else 1.0
 
-        # Only Obstacle Zone (2.10m < wx < 7.45m) within <=2.05m and low angular spin has accurate crater depth
-        in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (2.05 ** 2)
+        # Only Obstacle Zone (2.10m < wx < 7.45m) within <=2.45m and low angular spin has accurate crater depth
+        in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (2.45 ** 2)
         crater_zone = ((wx > 2.10) & (wx < 7.45)) if getattr(self, "exclude_competition_crater_zones", True) else np.ones(wx.shape, dtype=bool)
         obs_h = float(getattr(self, "camera_obs_h", 0.10))
         is_crater_pt = (wh < -float(getattr(self, "camera_crater_d", 0.055))) & crater_zone & in_crater_rng & (abs(wz_at_t) <= 0.35)
@@ -1225,10 +1225,23 @@ class ObstacleGapMapperNode(Node):
                 "dual_confirmed": bool(a.get("dual_confirmed", False) or b.get("dual_confirmed", False)),
             })
 
+        last_slam_rx = float(getattr(self, "last_slam_rx_s", -100.0))
+        try:
+            _now_s = self.get_clock().now().nanoseconds * 1e-9
+            slam_age_s = round(max(0.0, _now_s - last_slam_rx), 2) if last_slam_rx > -50.0 else None
+        except Exception:
+            slam_age_s = None
         payload = {
             "rover": {"x": rx, "y": ry, "yaw": ryaw, "pitch": self.rover_pitch},
             "obstacles_ahead": len(forward_obs),
             "gaps": gaps,
+            "slam_fusion": {
+                "enabled": bool(getattr(self, "enable_slam_fusion", True)),
+                "grids_fused": int(getattr(self, "slam_grid_count", 0)),
+                "cells_fused": int(getattr(self, "slam_fused_cells", 0)),
+                "rejected_stale": int(getattr(self, "slam_rejected_stale", 0)),
+                "age_s": slam_age_s,
+            },
         }
         out_msg = String()
         out_msg.data = json.dumps(payload)
@@ -1241,6 +1254,21 @@ class ObstacleGapMapperNode(Node):
         res_s = float(msg.info.resolution)
         if res_s <= 0.01:
             return
+        now_s = self.get_clock().now().nanoseconds * 1e-9
+        # Reject stale / time-travelled SLAM grids so a paused mapping node cannot
+        # keep resurrecting old obstacle evidence after the camera scene changed.
+        stamp_s = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        if stamp_s > 0.0:
+            age_s = now_s - stamp_s
+            if age_s > 2.0 or age_s < -2.0 or stamp_s < self.last_slam_stamp_s - 1e-3:
+                self.slam_rejected_stale = getattr(self, "slam_rejected_stale", 0) + 1
+                return
+            self.last_slam_stamp_s = max(self.last_slam_stamp_s, stamp_s)
+        frame = str(getattr(msg.header, "frame_id", "") or "").lstrip("/")
+        if frame and frame not in ("map", "world", "odom"):
+            self.slam_rejected_stale = getattr(self, "slam_rejected_stale", 0) + 1
+            return
+        self.slam_grid_count = getattr(self, "slam_grid_count", 0) + 1
         arr = np.asarray(msg.data, dtype=np.int16).reshape(int(msg.info.height), int(msg.info.width))
         ox = float(self.spawn_x) + float(msg.info.origin.position.x)
         oy = float(self.spawn_y) + float(msg.info.origin.position.y)
@@ -1274,6 +1302,7 @@ class ObstacleGapMapperNode(Node):
                     self.log_odds[uy[upd], ux[upd]] = np.maximum(self.log_odds[uy[upd], ux[upd]], 1.45)
                     self.hit_count[uy[upd], ux[upd]] = np.maximum(self.hit_count[uy[upd], ux[upd]], 3)
                     self.ema_z[uy[upd], ux[upd]] = np.maximum(self.ema_z[uy[upd], ux[upd]], float(getattr(self, "camera_obs_h", 0.12)))
+                    self.slam_fused_cells = getattr(self, "slam_fused_cells", 0) + int(np.count_nonzero(upd))
 
         free_m = (arr >= 0) & (arr <= 25)
         if np.any(free_m):
@@ -1285,7 +1314,7 @@ class ObstacleGapMapperNode(Node):
                 ix_f = np.clip((wx_f[in_f] / self.RES_M).astype(np.int32), 0, self.nx - 1)
                 iy_f = np.clip((wy_f[in_f] / self.RES_M).astype(np.int32), 0, self.ny - 1)
                 self.observed[iy_f, ix_f] = True
-        self.last_slam_rx_s = self.get_clock().now().nanoseconds * 1e-9
+        self.last_slam_rx_s = now_s
 
 
 def main(args=None) -> None:

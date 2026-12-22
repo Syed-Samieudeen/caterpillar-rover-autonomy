@@ -110,6 +110,10 @@ class MissionStateMachineNode(Node):
         self.tof_ok = False
         self.perception_mode = "INIT"
         self._fallback_logged = False
+        self._prescan_base_yaw: Optional[float] = None
+        self._prescan_stage: int = 0
+        self._prescan_dwell_t0_s: Optional[float] = None
+        self._prescan_logged: bool = False
 
         self.cycle = 1
         self.state = "SCAN_INIT"
@@ -138,6 +142,7 @@ class MissionStateMachineNode(Node):
         self._dump_yaw: float = 0.0
         self._dump_stop_xy: Tuple[float, float] = (min(1.82, self.berm_x + 0.38), max(0.62, self.berm_y))
         self._cycle1_return_entry_xy: Optional[Tuple[float, float]] = None
+        self._cycle1_outbound_goal_xy: Optional[Tuple[float, float]] = None
 
         # Stuck detection watchdog
         self._progress_xy: Tuple[float, float] = self.rover_xy
@@ -678,7 +683,7 @@ class MissionStateMachineNode(Node):
             if moved > 0.25:
                 self._progress_xy = (rx, ry)
                 self._progress_t_ns = now_ns
-            elif (now_ns - self._progress_t_ns) * 1e-9 > 9.0:
+            elif (now_ns - self._progress_t_ns) * 1e-9 > 14.0:
                 # Pick the lateral detour toward the arena centre rather than
                 # alternating blindly; then re-plan the return staging point so
                 # the detour actually changes the commanded goal.
@@ -696,11 +701,18 @@ class MissionStateMachineNode(Node):
         # Cycle 1 explores and chooses the best path dynamically; Cycle 2+ reuses the stored Cycle 1 corridor.
         strip_shift = 0.12 * ((self.cycle - 1) % 3)
         base_entry_y = min(3.40, 3.10 + strip_shift)
-        if self.cycle >= 2 and self.enable_route_memory and self._cycle1_return_entry_xy is not None and abs(self._recovery_offset_y) < 1e-3:
-            c1x, c1y = self._cycle1_return_entry_xy
-            tx_exc, ty_exc = self._safe_goal(max(7.58, min(8.20, c1x)), max(0.75, min(4.25, c1y)))
+        if self.cycle == 1:
+            tx_exc, ty_exc = self._safe_goal(7.62, max(0.65, min(4.35, base_entry_y + self._recovery_offset_y)))
+            if self._cycle1_outbound_goal_xy is None:
+                self._cycle1_outbound_goal_xy = (tx_exc, ty_exc)
+        elif self.enable_route_memory and self._cycle1_outbound_goal_xy is not None and abs(self._recovery_offset_y) < 1e-3:
+            # Replay the exact Cycle 1 outbound corridor endpoint so saved-route
+            # validation never rejects the route with goal_changed.
+            tx_exc, ty_exc = self._cycle1_outbound_goal_xy
         else:
             tx_exc, ty_exc = self._safe_goal(7.62, max(0.65, min(4.35, base_entry_y + self._recovery_offset_y)))
+            if self.cycle == 1:
+                self._cycle1_outbound_goal_xy = (tx_exc, ty_exc)
         # Longitudinal parallel straight-line N/S trench lanes (fresh undisturbed sand per pass, zero craters).
         # The AI planner replaces this fixed script with yield-ranked lanes once the
         # terrain layers have been observed; the hard-coded list stays as a fallback.
@@ -747,10 +759,71 @@ class MissionStateMachineNode(Node):
             elif self.scan_for_aruco_lock and not self.aruco_locked and state_elapsed < 14.5:
                 self._send_command(rx, ry, 0.25, "LOCALIZE_SCAN", 0.0, False, 0.0)
             else:
-                self._send_command(rx, ry, 0.0, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
-                if (not self.scan_for_aruco_lock or self.aruco_locked) and self.cloud_frames >= 5 and self.costmap_frames >= 3 and state_elapsed >= 1.5:
-                    self._emit_route_segment("start", out_seg_type, "empty", (tx_exc, ty_exc))
-                    self._transition("START_HIGH_TORQUE_LAUNCH", now_ns)
+                aruco_ready = (not self.scan_for_aruco_lock) or self.aruco_locked or (state_elapsed >= 14.5)
+                if not aruco_ready:
+                    self._send_command(rx, ry, 0.0, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
+                elif self.cloud_frames < 2 and state_elapsed < 4.5:
+                    # Wait briefly for initial stereo depth frames before sweeping
+                    self._send_command(rx, ry, 0.0, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
+                elif self._prescan_stage < 5 and state_elapsed < 11.5:
+                    # Startup panoramic Obstacle-Zone pre-scan (+28° left -> -38° right -> 0° center)
+                    # with short stationary dwells so stereo depth at 3.0m confirms all boulders & craters
+                    # BEFORE planning the global path and driving.
+                    if self._prescan_base_yaw is None:
+                        self._prescan_base_yaw = self.rover_yaw
+                        self.get_logger().info(
+                            "[PRESCAN] Starting panoramic 3.0m Obstacle-Zone sweep (+28 deg / -38 deg / 0 deg) before path planning."
+                        )
+                    yaw_left = self._prescan_base_yaw + math.radians(28.0)
+                    yaw_right = self._prescan_base_yaw - math.radians(38.0)
+                    yaw_center = self._prescan_base_yaw
+
+                    def _yaw_err(target_y: float) -> float:
+                        return abs(math.atan2(math.sin(target_y - self.rover_yaw), math.cos(target_y - self.rover_yaw)))
+
+                    if self._prescan_stage == 0:
+                        self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_left)
+                        if _yaw_err(yaw_left) < math.radians(4.5):
+                            self._prescan_stage = 1
+                            self._prescan_dwell_t0_s = now_s
+                    elif self._prescan_stage == 1:
+                        self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_left)
+                        if self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.40:
+                            self._prescan_stage = 2
+                    elif self._prescan_stage == 2:
+                        self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_right)
+                        if _yaw_err(yaw_right) < math.radians(4.5):
+                            self._prescan_stage = 3
+                            self._prescan_dwell_t0_s = now_s
+                    elif self._prescan_stage == 3:
+                        self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_right)
+                        if self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.40:
+                            self._prescan_stage = 4
+                    elif self._prescan_stage == 4:
+                        self._send_command(rx, ry, 0.30, "PRESCAN_SWEEP", 0.0, False, 0.0, goal_yaw=yaw_center)
+                        if _yaw_err(yaw_center) < math.radians(4.5):
+                            self._prescan_stage = 5
+                            self._prescan_dwell_t0_s = now_s
+                else:
+                    self._send_command(rx, ry, 0.0, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
+                    settled = (
+                        self._prescan_dwell_t0_s is not None and (now_s - self._prescan_dwell_t0_s) >= 0.25
+                    ) or (state_elapsed >= 11.5)
+                    if settled and self.costmap_frames >= 2:
+                        if not self._prescan_logged:
+                            self._prescan_logged = True
+                            if self._prescan_stage < 5:
+                                self.get_logger().warn(
+                                    f"[PRESCAN] Timeout (11.5s, stage={self._prescan_stage}) — launching with {self.cloud_frames} cloud / {self.costmap_frames} costmap frames."
+                                )
+                            else:
+                                self.get_logger().info(
+                                    f"[PRESCAN] Obstacle-Zone scan complete ({self.cloud_frames} cloud, {self.costmap_frames} costmap frames) — planning global path & launching!"
+                                )
+                        if self.scan_for_aruco_lock and not self.aruco_locked:
+                            self.get_logger().warn("[LOCALIZE_SCAN] ArUco scan timeout (14.5s) — proceeding with SLAM/odom + ToF.")
+                        self._emit_route_segment("start", out_seg_type, "empty", (tx_exc, ty_exc))
+                        self._transition("START_HIGH_TORQUE_LAUNCH", now_ns)
 
         elif self.state == "START_HIGH_TORQUE_LAUNCH":
             self._send_command(tx_exc, ty_exc, min(self.max_speed, 0.55), "START_HIGH_TORQUE", 0.0, False, 0.0)
@@ -1016,9 +1089,8 @@ class MissionStateMachineNode(Node):
                     )
                 if more_cycles and (self.max_cycles > 0 or enough_time) and ai_ok:
                     self.cycle += 1
-                    if self.cycle >= 2 and self.enable_route_memory and self._cycle1_return_entry_xy is not None:
-                        c1x, c1y = self._cycle1_return_entry_xy
-                        nxt_tx, nxt_ty = self._safe_goal(max(7.58, min(8.20, c1x)), max(0.75, min(4.25, c1y)))
+                    if self.enable_route_memory and self._cycle1_outbound_goal_xy is not None:
+                        nxt_tx, nxt_ty = self._cycle1_outbound_goal_xy
                     else:
                         nxt_strip = 0.12 * ((self.cycle - 1) % 3)
                         nxt_tx, nxt_ty = self._safe_goal(7.62, min(3.40, 3.10 + nxt_strip))

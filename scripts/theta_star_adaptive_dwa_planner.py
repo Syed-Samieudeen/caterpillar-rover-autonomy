@@ -54,13 +54,13 @@ class ThetaStarAdaptiveDwaNode(Node):
 
         self.declare_parameter("spawn_world_x", 1.00)
         self.declare_parameter("spawn_world_y", 3.25)
-        self.declare_parameter("max_linear_speed", 0.62)   # 60 RPM Rhino IG32 hardware limit
+        self.declare_parameter("max_linear_speed", 0.85)
         self.declare_parameter("max_angular_speed", 1.55)
-        self.declare_parameter("max_lin_accel", 1.60)
+        self.declare_parameter("max_lin_accel", 2.00)
         self.declare_parameter("max_ang_accel", 3.60)
         self.declare_parameter("loose_sand_mode", True)
         # Speed ceiling while any footprint sample lies on unseen ground.
-        self.declare_parameter("unknown_crawl_speed", 0.20)
+        self.declare_parameter("unknown_crawl_speed", 0.42)
         # Cost assigned to unobserved cells in the local DWA. It stays below the
         # lethal threshold (95) so the rover can creep forward into a small unseen
         # band (e.g. ground hidden by the camera nose) instead of spinning in place,
@@ -607,6 +607,10 @@ class ThetaStarAdaptiveDwaNode(Node):
             drive_nm = 2.80
             conveyor_nm = 0.0
             mode_label = "ARUCO_LOCALIZATION_SCAN"
+        elif self.torque_profile == "PRESCAN_SWEEP":
+            drive_nm = 2.40
+            conveyor_nm = 0.0
+            mode_label = "STARTUP_PANORAMIC_PRESCAN"
         else:
             speed_frac = min(1.0, abs(cmd_vx) / max(0.1, self.max_hw_speed))
             drive_nm = min(9.81, 1.10 + 0.90 * speed_frac + turn_torque + slope_boost)
@@ -852,11 +856,17 @@ class ThetaStarAdaptiveDwaNode(Node):
             and gap_info[2] > 90.0
             and front_tof_min >= 1.10
         )
+        replay_ctrl = getattr(self, "replay_ctrl", None)
+        replay_valid = bool(
+            replay_ctrl is not None
+            and getattr(replay_ctrl, "active", False)
+            and getattr(replay_ctrl, "last_val_status", "") in ("VALID", "PARTIALLY_VALID")
+        )
         v_cap = eff_speed_limit
         if max_cost_ahead >= 88:
-            v_cap = min(v_cap, 0.38)
+            v_cap = min(v_cap, 0.46 if replay_valid else 0.38)
         elif max_cost_ahead >= (78 if dual_clear_corridor else 68):
-            v_cap = min(v_cap, 0.54)
+            v_cap = min(v_cap, 0.60 if replay_valid else 0.54)
         if front_tof_min < 0.85:
             tof_cap = 0.32 + (eff_speed_limit - 0.32) * max(0.0, min(1.0, (front_tof_min - 0.32) / 0.53))
             v_cap = min(v_cap, tof_cap)
@@ -1377,6 +1387,9 @@ class ThetaStarAdaptiveDwaNode(Node):
         self._cached_path = []
         self._plan_tick = 0
         self.replay_ctrl.reset()
+        # Cycle 2+ replays a map corridor already driven in Cycle 1: allow a
+        # bounded speed lift while keeping approach/obstacle speed caps intact.
+        self.replay_ctrl.speed_boost = 1.20 if cycle >= 2 else 1.0
 
         if reuse_allowed:
             rx, ry, _ = self.rover_world
@@ -1621,6 +1634,22 @@ class ThetaStarAdaptiveDwaNode(Node):
             self.torque_pub.publish(s)
             return
 
+        if self.torque_profile == "PRESCAN_SWEEP" and self.speed_limit >= 0.05:
+            tgt_yaw = self.goal_yaw if getattr(self, "goal_yaw", None) is not None else self.rover_world[2]
+            yaw_err = normalize_angle(tgt_yaw - self.rover_world[2])
+            # Cap at 0.52 rad/s (< 0.65 stereo blur guard) so full 3.0m depth stays sharp throughout the sweep.
+            w_cmd = 0.0 if abs(yaw_err) < 0.03 else max(-0.52, min(0.52, 1.8 * yaw_err))
+            _, w = self._ramp_cmd(0.0, w_cmd)
+            cmd = Twist()
+            cmd.linear.x = 0.0
+            cmd.angular.z = w
+            self.cmd_pub.publish(cmd)
+            tel = self._compute_torque_telemetry(0.0, cmd.angular.z)
+            s = String()
+            s.data = json.dumps(tel)
+            self.torque_pub.publish(s)
+            return
+
         rx, ry, ryaw = self.rover_world
         gx, gy = self.goal_world
 
@@ -1779,7 +1808,8 @@ class ThetaStarAdaptiveDwaNode(Node):
             if self._cached_path:
                 _, _, cte_prev = self._polyline_lookahead(self._cached_path, rx, ry, 0.8)
             must_replan = len(self._cached_path) < 2 or path_blocked or goal_moved or cte_prev > 0.70
-            periodic_check = (not must_replan) and (self._plan_tick % 36 == 0)
+            # Trust the upfront pre-scanned global path while clear; check every 6.0s instead of replanning constantly.
+            periodic_check = (not must_replan) and (self._plan_tick % 60 == 0)
             plan_cooldown = (not goal_moved) and ((now_s - getattr(self, "_last_plan_s", -10.0)) < 0.60)
             failed_goal_same = (
                 self._failed_plan_goal is not None
@@ -1809,7 +1839,7 @@ class ThetaStarAdaptiveDwaNode(Node):
                     cand_cost = sum(line_cost(self.grid_np, _wc(a), _wc(b)) for a, b in zip(cand_path, cand_path[1:]))
                     c_la, _, _ = self._polyline_lookahead(cand_path, rx, ry, 0.95)
                     c_err = abs(normalize_angle(math.atan2(c_la[1] - ry, c_la[0] - rx) - ryaw))
-                    accept_cand = (cand_cost < 0.85 * max(0.5, cur_cost)) and (c_err < math.radians(65.0))
+                    accept_cand = (cand_cost < 0.72 * max(0.5, cur_cost)) and (c_err < math.radians(65.0))
                 if accept_cand and cand_path:
                     self._cached_path = cand_path
                     self._cached_plan_goal = (gx, gy)

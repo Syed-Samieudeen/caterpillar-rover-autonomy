@@ -44,6 +44,7 @@ def generate_launch_description():
     max_cycles = LaunchConfiguration("max_cycles")
     scan_for_aruco_lock = LaunchConfiguration("scan_for_aruco_lock")
     enable_rtabmap = LaunchConfiguration("enable_rtabmap")
+    enable_slam_fusion = LaunchConfiguration("enable_slam_fusion")
     process_width = LaunchConfiguration("process_width")
     process_height = LaunchConfiguration("process_height")
     target_fps = LaunchConfiguration("target_fps")
@@ -52,6 +53,7 @@ def generate_launch_description():
     compute_threads = LaunchConfiguration("compute_threads")
     rtabmap_detection_rate = LaunchConfiguration("rtabmap_detection_rate")
     rtabmap_range_max = LaunchConfiguration("rtabmap_range_max")
+    scan_range_m = LaunchConfiguration("scan_range_m")
 
     robot_description = ParameterValue(
         Command(["xacro ", xacro_file, " rover_name:=", rover_name]),
@@ -79,7 +81,11 @@ def generate_launch_description():
         package="robot_state_publisher",
         executable="robot_state_publisher",
         output="screen",
-        parameters=[{"robot_description": robot_description, "use_sim_time": use_sim_time}],
+        parameters=[{
+            "robot_description": robot_description,
+            "use_sim_time": use_sim_time,
+            "publish_frequency": 50.0,
+        }],
     )
 
     bridge = Node(
@@ -112,6 +118,7 @@ def generate_launch_description():
             "target_fps": target_fps,
             "opencv_threads": opencv_threads,
             "use_wls_filter": use_wls_filter,
+            "max_depth_m": ParameterValue(scan_range_m, value_type=float),
         }],
         output="screen",
     )
@@ -132,7 +139,11 @@ def generate_launch_description():
         package="rover_sim",
         executable="obstacle_gap_mapper.py",
         condition=IfCondition(autonomy),
-        parameters=[{"use_sim_time": use_sim_time}],
+        parameters=[{
+            "use_sim_time": use_sim_time,
+            "enable_slam_fusion": ParameterValue(enable_slam_fusion, value_type=bool),
+            "max_scan_range_m": ParameterValue(scan_range_m, value_type=float),
+        }],
         output="screen",
     )
 
@@ -198,27 +209,28 @@ def generate_launch_description():
             DeclareLaunchArgument("rviz", default_value="true"),
             DeclareLaunchArgument("use_ground_truth", default_value="false"),
             DeclareLaunchArgument("simulate_camera_failure", default_value="false"),
-            DeclareLaunchArgument("max_speed", default_value="0.62"),
+            DeclareLaunchArgument("max_speed", default_value="0.85"),
             DeclareLaunchArgument("berm_rel_x", default_value="1.00"),
             DeclareLaunchArgument("berm_rel_y", default_value="4.25"),
             DeclareLaunchArgument("deadline_sec", default_value="600.0"),
             DeclareLaunchArgument("dig_duration_sec", default_value="30.0"),
             DeclareLaunchArgument("dump_duration_sec", default_value="20.0"),
-            DeclareLaunchArgument("max_cycles", default_value="2"),
+            DeclareLaunchArgument("max_cycles", default_value="4"),
             DeclareLaunchArgument("scan_for_aruco_lock", default_value="false"),
             DeclareLaunchArgument("enable_route_memory", default_value="true"),
             DeclareLaunchArgument("enable_rtabmap", default_value="true"),
-            # i5 dev profile. On an i3 mini-PC override: process_width:=320
-            # process_height:=180 target_fps:=8.0 opencv_threads:=1
-            # use_wls_filter:=false compute_threads:=1 rtabmap_detection_rate:=5.0
+            DeclareLaunchArgument("enable_slam_fusion", default_value="false"),
+            # Balanced profile: sharp 640x360 depth WITHOUT slow WLS so costmap never goes stale
+            # and RTAB-Map stays active for SLAM mapping without injecting fake obstacles into costmap.
             DeclareLaunchArgument("process_width", default_value="640"),
             DeclareLaunchArgument("process_height", default_value="360"),
-            DeclareLaunchArgument("target_fps", default_value="12.0"),
-            DeclareLaunchArgument("opencv_threads", default_value="3"),
-            DeclareLaunchArgument("use_wls_filter", default_value="true"),
-            DeclareLaunchArgument("compute_threads", default_value="4"),
-            DeclareLaunchArgument("rtabmap_detection_rate", default_value="10.0"),
+            DeclareLaunchArgument("target_fps", default_value="10.0"),
+            DeclareLaunchArgument("opencv_threads", default_value="2"),
+            DeclareLaunchArgument("use_wls_filter", default_value="false"),
+            DeclareLaunchArgument("compute_threads", default_value="2"),
+            DeclareLaunchArgument("rtabmap_detection_rate", default_value="2.0"),
             DeclareLaunchArgument("rtabmap_range_max", default_value="4.5"),
+            DeclareLaunchArgument("scan_range_m", default_value="3.00"),
             SetEnvironmentVariable("IGN_IP", "127.0.0.1"),
             SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"),
             SetEnvironmentVariable("OMP_NUM_THREADS", compute_threads),

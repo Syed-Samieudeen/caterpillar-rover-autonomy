@@ -78,6 +78,9 @@ class RouteReplayController:
         self._last_validation: Optional[RouteValidationResult] = None
         self._consec_dwa_fail: int = 0
         self._halfway_goal_xy: Optional[Tuple[float, float]] = None
+        self.speed_boost: float = 1.0
+        self._progress_xy: Optional[Tuple[float, float]] = None
+        self._progress_s: float = 0.0
 
     def reset(self) -> None:
         self.active = False
@@ -89,6 +92,9 @@ class RouteReplayController:
         self._last_validation = None
         self._consec_dwa_fail = 0
         self._halfway_goal_xy = None
+        self.speed_boost = 1.0
+        self._progress_xy = None
+        self._progress_s = 0.0
 
     def activate_route(
         self,
@@ -119,6 +125,8 @@ class RouteReplayController:
         eff_goal_xy = self._halfway_goal_xy if self._halfway_goal_xy is not None else goal_xy
         self._last_reval_s = now_s
         self._last_mode_switch_s = now_s
+        self._progress_xy = (float(start_xy[0]), float(start_xy[1]))
+        self._progress_s = now_s
 
         res = self.validator.validate_route(
             waypoints=self.active_waypoints,
@@ -323,8 +331,10 @@ class RouteReplayController:
             obs_list = self._last_validation.waypoint_observed[self.cur_idx:hi]
             if clrs:
                 min_clr = min(clrs)
-            if obs_list and not all(obs_list):
-                has_unknown = True
+            if obs_list:
+                missing = sum(1 for o in obs_list if not o)
+                if missing >= max(3, len(obs_list) // 2 + 1):
+                    has_unknown = True
 
         # Check turning sharpness within next ~0.95 m
         prev_ang = ryaw
@@ -346,18 +356,21 @@ class RouteReplayController:
         # Skid-steer traction slip derate
         slip_scale = max(0.45, min(1.0, 1.0 - 0.65 * max(0.0, slip_ratio - 0.16)))
 
+        # Cycle 2+ replay is on already-traversed validated ground: allow a modest
+        # straight/turn speed lift while keeping approach and braking caps.
+        boost = max(1.0, min(1.25, float(getattr(self, "speed_boost", 1.0))))
         if has_unknown or loc_uncertainty_m > 0.35:
             zone = "UNCERTAIN_TERRAIN"
-            base_v = 0.32
+            base_v = 0.32 * min(boost, 1.15)
         elif min_clr < 0.18:
             zone = "NARROW_PASSAGE"
             base_v = 0.38 if not is_loaded else 0.34
         elif has_turn:
             zone = "TURNING"
-            base_v = 0.44 if not is_loaded else 0.36
+            base_v = (0.44 if not is_loaded else 0.36) * boost
         else:
             zone = "STRAIGHT_VALIDATED"
-            base_v = self.max_hw_speed if not is_loaded else min(self.max_hw_speed, 0.56)
+            base_v = (self.max_hw_speed if not is_loaded else min(self.max_hw_speed, 0.56)) * boost
 
         v_final = max(0.16, min(v_cap, base_v * slip_scale, v_brake))
         return zone, round(v_final, 3)
@@ -422,13 +435,28 @@ class RouteReplayController:
                 )
         eff_goal_xy = self._halfway_goal_xy if self._halfway_goal_xy is not None else goal_xy
 
+        # Route-replay progress watchdog: escape prolonged pivoting/creep even when
+        # cross-track error stays small and DWA still returns bounded commands.
+        if self._progress_xy is None or math.hypot(rx - self._progress_xy[0], ry - self._progress_xy[1]) >= 0.12:
+            self._progress_xy = (rx, ry)
+            self._progress_s = now_s
+        route_stalled = (
+            (now_s - self._progress_s) >= 5.0
+            and math.hypot(eff_goal_xy[0] - rx, eff_goal_xy[1] - ry) > 0.65
+        )
+
         self._consec_dwa_fail = self._consec_dwa_fail + 1 if dwa_failed else 0
         persistent_dwa_fail = self._consec_dwa_fail >= 8
 
         # Periodic live re-validation every 0.65 s OR immediately on persistent DWA block / large deviation
         partial_ms = 0.0
-        need_reval = persistent_dwa_fail or (cte > 1.15) or ((now_s - self._last_reval_s) >= 0.65)
-        if (need_reval and (now_s - self._last_mode_switch_s) >= self.mode_hysteresis_s) or persistent_dwa_fail or cte > 1.15:
+        need_reval = persistent_dwa_fail or route_stalled or (cte > 1.15) or ((now_s - self._last_reval_s) >= 0.65)
+        if (
+            (need_reval and (now_s - self._last_mode_switch_s) >= self.mode_hysteresis_s)
+            or persistent_dwa_fail
+            or cte > 1.15
+            or route_stalled
+        ):
             self._last_reval_s = now_s
             val = self.validator.validate_route(
                 waypoints=self.active_waypoints,
@@ -446,7 +474,7 @@ class RouteReplayController:
             self.last_val_status = val.status
             self.last_val_reason = val.reason
 
-            if cte > 1.15 or persistent_dwa_fail:
+            if cte > 1.15 or persistent_dwa_fail or route_stalled:
                 self._consec_dwa_fail = 0
                 # Try recovering back onto next clear downstream waypoint
                 rejoin_idx = min(len(self.active_waypoints) - 1, wp_idx + 4)
@@ -469,6 +497,8 @@ class RouteReplayController:
                     self.cur_idx = 0
                     self.mode = self.MODE_RECOVERY
                     self._last_mode_switch_s = now_s
+                    self._progress_xy = (rx, ry)
+                    self._progress_s = now_s
                     wp_idx = 0
                 else:
                     self.active = False
@@ -497,6 +527,8 @@ class RouteReplayController:
                 if spliced:
                     self.mode = self.MODE_PARTIAL
                     self._last_mode_switch_s = now_s
+                    self._progress_xy = (rx, ry)
+                    self._progress_s = now_s
                 else:
                     self.active = False
                     self.mode = self.MODE_FULL

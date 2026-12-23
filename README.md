@@ -217,6 +217,17 @@ The eight scenarios are `no_obstacles`, `rocks`, `craters`, `blocked_route`,
 `alternative_route`, `narrow_passage`, `no_safe_route`, `deadlock_recovery`;
 results are written to `/tmp/opencode/nav_validation_report.json`.
 
+To view the headed stereo distance UI (`scripts/stereo_fast_avoid_sim.py --dry-run`)
+live alongside the real navigation nodes (pair of synthetic OV9281 `mono8`
+images, so SGBM disparity computes rock distances in cm without Gazebo):
+
+```bash
+python3 scripts/nav_validation_harness.py --scenario rocks --timeout 60 --stereo-ui
+```
+
+On real hardware, the click-to-measure stereo depth viewer is
+`python3 scripts/stereo_live_ui.py` (requires two physical OV9281 cameras).
+
 ## Validation
 
 ```bash

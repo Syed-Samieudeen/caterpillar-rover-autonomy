@@ -34,6 +34,14 @@ try:
     from rclpy._rclpy_pybind11 import RCLError
 except ImportError:
     RCLError = RuntimeError
+from arena_zones import (
+    ARENA_LENGTH_X_M as VERIFIED_ARENA_LENGTH_X_M,
+    ARENA_WIDTH_Y_M as VERIFIED_ARENA_WIDTH_Y_M,
+    CRATER_EXCLUSION_EAST_X_MIN_M,
+    CRATER_EXCLUSION_WEST_X_MAX_M,
+    CLEAN_EXCAVATION_X_RANGE_M,
+    INITIAL_ROVER_POSE,
+)
 from sensor_msgs.msg import Imu, LaserScan, PointCloud2
 from std_msgs.msg import MultiArrayDimension, String, UInt8MultiArray
 from visualization_msgs.msg import Marker, MarkerArray
@@ -61,8 +69,8 @@ def yaw_pitch_from_quat(x: float, y: float, z: float, w: float) -> Tuple[float, 
 class ObstacleGapMapperNode(Node):
     """Builds probabilistic 2.5D costmap + ESDF, clusters obstacles, and extracts gaps."""
 
-    ARENA_W_M = 9.0
-    ARENA_H_M = 5.0
+    ARENA_W_M = VERIFIED_ARENA_LENGTH_X_M
+    ARENA_H_M = VERIFIED_ARENA_WIDTH_Y_M
     RES_M = 0.05
     ROVER_HALF_W = 0.315
     SIDE_CLEARANCE = 0.165
@@ -70,8 +78,8 @@ class ObstacleGapMapperNode(Node):
     def __init__(self) -> None:
         super().__init__("obstacle_gap_mapper")
 
-        self.declare_parameter("spawn_world_x", 1.00)
-        self.declare_parameter("spawn_world_y", 3.25)
+        self.declare_parameter("spawn_world_x", INITIAL_ROVER_POSE[0])
+        self.declare_parameter("spawn_world_y", INITIAL_ROVER_POSE[1])
         self.declare_parameter("max_scan_range_m", 3.00)
         self.declare_parameter("clear_free_space", True)
         self.declare_parameter("enforce_arena_bounds", True)
@@ -327,7 +335,9 @@ class ObstacleGapMapperNode(Node):
         wx = rx + cy * bx - sy_r * by
         wy = ry + sy_r * bx + cy * by
         # Starting/Construction Zone (x <= 2.10m) & Excavation Zone (x >= 7.45m) have no craters.
-        if getattr(self, "exclude_competition_crater_zones", True) and (wx <= 2.10 or wx >= 7.45):
+        if getattr(self, "exclude_competition_crater_zones", True) and (
+            wx <= CRATER_EXCLUSION_WEST_X_MAX_M or wx >= CRATER_EXCLUSION_EAST_X_MIN_M
+        ):
             return
         self._inject_world_hit(bx, by, -0.10, +1.25)
         ix, iy = int(wx / self.RES_M), int(wy / self.RES_M)
@@ -690,7 +700,9 @@ class ObstacleGapMapperNode(Node):
         # Vote crater bowls out to crater_range_m (3.50 m default) when turn rate is low.
         crater_rng = float(getattr(self, "crater_range_m", 3.50))
         in_crater_rng = ((wx - rx) ** 2 + (wy - ry) ** 2) <= (crater_rng ** 2)
-        crater_zone = ((wx > 2.10) & (wx < 7.45)) if getattr(self, "exclude_competition_crater_zones", True) else np.ones(wx.shape, dtype=bool)
+        crater_zone = (
+            (wx > CRATER_EXCLUSION_WEST_X_MAX_M) & (wx < CRATER_EXCLUSION_EAST_X_MIN_M)
+        ) if getattr(self, "exclude_competition_crater_zones", True) else np.ones(wx.shape, dtype=bool)
         obs_h = float(getattr(self, "camera_obs_h", 0.10))
         vote_d = float(getattr(self, "camera_crater_vote_d", min(0.050, float(getattr(self, "camera_crater_d", 0.055)))))
         is_crater_pt = (wh < -vote_d) & crater_zone & in_crater_rng & (abs(wz_at_t) <= 0.35)
@@ -868,8 +880,8 @@ class ObstacleGapMapperNode(Node):
         """
         if not getattr(self, "clean_excavation_zone", False):
             return None
-        x0 = int(round(7.45 / self.RES_M))
-        x1 = int(round(8.80 / self.RES_M))
+        x0 = int(round(CLEAN_EXCAVATION_X_RANGE_M[0] / self.RES_M))
+        x1 = int(round(CLEAN_EXCAVATION_X_RANGE_M[1] / self.RES_M))
         if x0 >= x1:
             return None
         mask = np.zeros((self.ny, self.nx), dtype=bool)
@@ -926,8 +938,8 @@ class ObstacleGapMapperNode(Node):
             crater_latched &= ~(stale & ~persist)
             return
         if getattr(self, "exclude_competition_crater_zones", True):
-            cand[:, :int(round(2.10 / res))] = False
-            cand[:, int(round(7.45 / res)):] = False
+            cand[:, :int(round(CRATER_EXCLUSION_WEST_X_MAX_M / res))] = False
+            cand[:, int(round(CRATER_EXCLUSION_EAST_X_MIN_M / res)):] = False
         support = cv2.filter2D(
             cand.astype(np.uint8), cv2.CV_8U, np.ones((5, 5), np.uint8)
         )
@@ -1040,8 +1052,8 @@ class ObstacleGapMapperNode(Node):
             crater_bool = obs_binary.astype(bool) & (self.ema_z < -0.06)
         # Guarantee zero crater flags inside Starting/Construction Zone (x <= 2.10) or Excavation Zone (x >= 7.45)
         if getattr(self, "exclude_competition_crater_zones", True):
-            crater_bool[:, :int(2.10 / self.RES_M)] = False
-            crater_bool[:, int(7.45 / self.RES_M):] = False
+            crater_bool[:, :int(CRATER_EXCLUSION_WEST_X_MAX_M / self.RES_M)] = False
+            crater_bool[:, int(CRATER_EXCLUSION_EAST_X_MIN_M / self.RES_M):] = False
         crater_mask = crater_bool.astype(np.uint8)
         hard_mask |= cv2.dilate(crater_mask, self._k_crater) > 0
 
@@ -1149,8 +1161,8 @@ class ObstacleGapMapperNode(Node):
                 crater_evidence |= crater_latched
             crater_bit = crater_evidence.astype(np.uint8) << 7
             if getattr(self, "exclude_competition_crater_zones", True):
-                crater_bit[:, :int(2.10 / self.RES_M)] = 0
-                crater_bit[:, int(7.45 / self.RES_M):] = 0
+                crater_bit[:, :int(CRATER_EXCLUSION_WEST_X_MAX_M / self.RES_M)] = 0
+                crater_bit[:, int(CRATER_EXCLUSION_EAST_X_MIN_M / self.RES_M):] = 0
             rough_code = np.clip(np.round(rough_m * 500.0), 0, 127).astype(np.uint8) | crater_bit
             layers = np.stack([obs_conf, elev_code, slope_pct, rough_code], axis=0)
             tmsg = UInt8MultiArray()

@@ -158,6 +158,65 @@ The hinge is servo controlled. Configure `HINGE_SERVO_PIN`, `HINGE_RAISED_US` an
 output. The existing firmware's encoder calibration and reduced motor limits remain.
 No physical pin assignments, IMU type or servo endpoints have been guessed.
 
+## Verified arena coordinate map and autonomous navigation
+
+`scripts/arena_zones.py` is the single source of truth for the verified `world`-frame
+coordinates (origin at the south-west corner of the 9 m x 5 m sand bed, +X toward
+Excavation, +Y toward the north Starting Zone wall, nominal sand z = 0.30 m):
+
+| Zone | X (m) | Y (m) | Size (m) |
+|---|---|---|---|
+| Starting Zone | `[0.00, 2.00]` | `[1.50, 5.00]` | 2.0 x 3.5 |
+| Construction Zone | `[0.00, 2.00]` | `[0.00, 1.50]` | 2.0 x 1.5 |
+| Obstacle Zone | `[2.00, 7.50]` | `[0.00, 5.00]` | 5.5 x 5.0 |
+| Excavation Zone | `[7.50, 9.00]` | `[0.00, 5.00]` | 1.5 x 5.0 (entire 5 m end section) |
+
+Initial rover pose: `(1.00, 3.25, yaw 0 rad)` in the Starting Zone.
+Predefined destinations: Excavation `(7.62, 3.10)`, Construction berm `(1.00, 0.75)`.
+
+Mission order: **STARTING ZONE -> EXCAVATION ZONE -> CONSTRUCTION ZONE**. The
+existing 6-node pipeline is reused: EKF+VO+IMU+ArUco localization
+(`state_estimator.py`), 6x ToF + stereo depth log-odds fusion and crater latches
+(`obstacle_gap_mapper.py`), gap scoring (`gap_confidence_evaluator.py`),
+clearance-weighted A* + 3-circle DWA (`theta_star_adaptive_dwa_planner.py`), and
+`mission_state_machine.py`. Arrival at Excavation requires the rover centre to
+cross `x >= 7.50` (not merely approach the goal radius). Bounded recovery budgets
+in both the planner and mission FSM latch `NO_SAFE_ROUTE` / `SAFE_STOP_NO_ROUTE`
+after repeated failed recovery attempts, preventing infinite retry/oscillation
+loops.
+
+Pure navigation (no excavation/dump dwell), preserving all sensor-driven planning:
+
+```bash
+source /opt/ros/humble/setup.bash
+cd ~/autonomous_rover_ws/src/rover_sim
+python3 scripts/start_autonomous_sim.py --navigation-only --disable-route-memory
+```
+
+RViz (`config/rover_stereo.rviz`, `world` fixed frame) is launched by default and
+shows `/stereo/costmap`, `/planned_path`, `/arena/zone_markers`,
+`/stereo/obstacle_markers`, `/stereo/depth_points`, all six `/tof/*` scans, and
+the OV9281 camera views. Use `--no-rviz` or `--headless` to disable it.
+
+### Sensor-injection validation (no Gazebo required)
+
+`scripts/nav_validation_harness.py` runs the **real** ROS localization, mapping,
+planner and mission nodes with analytically generated ToF `LaserScan`, stereo
+`PointCloud2`, wheel odometry and IMU messages from a hidden test scene. Only the
+generated sensor messages reach the navigation nodes; ground truth is used
+exclusively to score collisions, clearance and zone arrival. It validates the ROS
+perception/planning/control chain, **not** Gazebo rendering or sand physics:
+
+```bash
+source /opt/ros/jazzy/setup.bash   # or humble
+PYTHONDONTWRITEBYTECODE=1 ROS_LOCALHOST_ONLY=1 \
+  python3 scripts/nav_validation_harness.py --all --timeout 90
+```
+
+The eight scenarios are `no_obstacles`, `rocks`, `craters`, `blocked_route`,
+`alternative_route`, `narrow_passage`, `no_safe_route`, `deadlock_recovery`;
+results are written to `/tmp/opencode/nav_validation_report.json`.
+
 ## Validation
 
 ```bash

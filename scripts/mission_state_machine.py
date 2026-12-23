@@ -30,6 +30,19 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool, Float32, Float64, String, UInt8MultiArray
 from visualization_msgs.msg import Marker, MarkerArray
 
+from arena_zones import (
+    BERM_CENTER_XY,
+    BERM_SIZE_XY,
+    CONSTRUCTION_DESTINATION_XY,
+    CONSTRUCTION_ZONE,
+    EXCAVATION_DESTINATION_XY,
+    EXCAVATION_ZONE,
+    INITIAL_ROVER_POSE,
+    STARTING_ZONE,
+    in_construction_zone,
+    in_excavation_zone,
+    in_starting_zone,
+)
 from mission_ai_supervisor import MissionSupervisor, SupervisorConfig
 
 
@@ -39,8 +52,8 @@ class MissionStateMachineNode(Node):
     def __init__(self) -> None:
         super().__init__("mission_state_machine")
 
-        self.declare_parameter("spawn_world_x", 1.00)
-        self.declare_parameter("spawn_world_y", 3.25)
+        self.declare_parameter("spawn_world_x", INITIAL_ROVER_POSE[0])
+        self.declare_parameter("spawn_world_y", INITIAL_ROVER_POSE[1])
         self.declare_parameter("max_linear_speed", 0.62)
         # Competition parameters (CAC 2027 PS Updated.pdf):
         # - Page 2 Spec 7: Berm midpoint relative to top-left corner of Starting Zone (default X=1.0m, Y=4.25m -> world y=0.75m)
@@ -63,6 +76,10 @@ class MissionStateMachineNode(Node):
         self.declare_parameter("ai_energy_reserve_frac", 0.30)
         self.declare_parameter("ai_min_cycle_sand_kg", 2.0)
         self.declare_parameter("berm_pattern_enabled", True)
+        # Navigation-only mission: STARTING -> EXCAVATION -> CONSTRUCTION without
+        # excavation/dump dwell. Uses the exact same sensor-driven planner and goals.
+        self.declare_parameter("navigation_only", False)
+        self.declare_parameter("max_progress_watchdog_triggers", 6)
 
         self.spawn_x = float(self.get_parameter("spawn_world_x").value)
         self.spawn_y = float(self.get_parameter("spawn_world_y").value)
@@ -80,6 +97,8 @@ class MissionStateMachineNode(Node):
         self.enable_route_memory = bool(self.get_parameter("enable_route_memory").value)
         self.enable_mission_ai = bool(self.get_parameter("enable_mission_ai").value)
         self.berm_pattern_enabled = bool(self.get_parameter("berm_pattern_enabled").value)
+        self.navigation_only = bool(self.get_parameter("navigation_only").value)
+        self.max_progress_watchdog_triggers = max(1, int(self.get_parameter("max_progress_watchdog_triggers").value))
         self.ai_min_cycle_sand_kg = float(self.get_parameter("ai_min_cycle_sand_kg").value)
         ai_cfg = SupervisorConfig(
             deadline_sec=self.deadline_sec,
@@ -148,6 +167,11 @@ class MissionStateMachineNode(Node):
         self._progress_xy: Tuple[float, float] = self.rover_xy
         self._progress_t_ns: Optional[int] = None
         self._recovery_offset_y = 0.0
+        self._progress_watchdog_count = 0
+        self._best_mission_goal_dist_m = None
+        self._last_cmd_goal_xy: Optional[Tuple[float, float]] = None
+        self._route_no_safe_route = False
+        self._nav_arrival_status = "PENDING"
 
         # Explainable mission AI state
         self._dig_plan = None
@@ -244,9 +268,10 @@ class MissionStateMachineNode(Node):
                 "FIRST_CYCLE_ROUTE_RECORDING", "ROUTE_LOADING", "ROUTE_VALIDATION",
                 "ROUTE_REPLAY", "PARTIAL_REPLANNING", "FULL_REPLANNING",
                 "ROUTE_RECOVERY", "ROUTE_SAVING", "ROUTE_COMPLETED",
-                "HALFWAY_RETURN_REPLAY", "HALFWAY_RESCAN_TO_BERM",
+                "HALFWAY_RETURN_REPLAY", "HALFWAY_RESCAN_TO_BERM", "NO_SAFE_ROUTE",
             ):
                 self.route_memory_state = m
+            self._route_no_safe_route = (m == "NO_SAFE_ROUTE")
         except Exception:
             pass
 
@@ -280,6 +305,8 @@ class MissionStateMachineNode(Node):
         msg.data = json.dumps(payload)
         self.route_seg_pub.publish(msg)
         if event == "start":
+            self._progress_watchdog_count = 0
+            self._route_no_safe_route = False
             if halfway_ret:
                 self.route_memory_state = "HALFWAY_RETURN_REPLAY"
             elif reuse_allowed:
@@ -483,6 +510,9 @@ class MissionStateMachineNode(Node):
         else:
             g.pose.orientation.w = 1.0
         self.goal_pub.publish(g)
+        if self._last_cmd_goal_xy is None or abs(self._last_cmd_goal_xy[0] - gx) > 0.25 or abs(self._last_cmd_goal_xy[1] - gy) > 0.25:
+            self._best_mission_goal_dist_m = None
+        self._last_cmd_goal_xy = (gx, gy)
 
         sp = Float32()
         sp.data = float(max(0.0, speed) * self._ai_speed_scale)
@@ -525,6 +555,8 @@ class MissionStateMachineNode(Node):
         self._progress_xy = self.rover_xy
         self._progress_t_ns = now_ns
         self._recovery_offset_y = 0.0
+        if new_state != "SAFE_STOP_NO_ROUTE":
+            self._progress_watchdog_count = 0
         if new_state == "EXCAVATE_HIGH_TORQUE":
             self.dig_stage = 0
             self.dig_leg_t0_ns = now_ns
@@ -564,8 +596,12 @@ class MissionStateMachineNode(Node):
             "conveyor_tilt_deg": round(self.conveyor_angle * self.max_conveyor_tilt_deg, 1),
             "dig_duration_s": round(self.dig_duration_sec, 1),
             "dig_speed_mps": round(self.last_dig_speed, 2),
-            "in_excavation_zone": rx >= 7.50,
-            "in_construction_zone": (rx <= 2.00 and ry <= 1.50),
+            "mission_mode": "NAVIGATION_ONLY" if self.navigation_only else "FULL_MISSION",
+            "arrival_status": self._nav_arrival_status,
+            "planner_safe_stop": bool(self._route_no_safe_route or self.state == "SAFE_STOP_NO_ROUTE"),
+            "in_starting_zone": in_starting_zone(rx, ry),
+            "in_excavation_zone": in_excavation_zone(rx, ry),
+            "in_construction_zone": in_construction_zone(rx, ry),
             "pre_entry_aligned": self.pre_entry_aligned,
             "hopper_xy": [
                 round(rx - 0.38 * math.cos(self.rover_yaw), 3),
@@ -619,8 +655,18 @@ class MissionStateMachineNode(Node):
         self._publish_telemetry(total_elapsed)
 
         if self.estop_active or getattr(self, "hardware_fault", ""):
-            if self.state in ("START_HIGH_TORQUE_LAUNCH", "OUTBOUND_HIGH_SPEED", "LOADED_HIGH_TORQUE_START", "RETURN_HIGH_SPEED"):
+            if self.state in ("START_HIGH_TORQUE_LAUNCH", "OUTBOUND_HIGH_SPEED", "LOADED_HIGH_TORQUE_START", "RETURN_HIGH_SPEED", "RETURN_TO_CONSTRUCTION"):
                 self._emit_route_segment("abort")
+            self._send_command(rx, ry, 0.0, "DUMP_HOLD", 0.0, False)
+            return
+
+        if self._route_no_safe_route and self.state not in ("SCAN_INIT", "MISSION_COMPLETE", "SAFE_STOP_NO_ROUTE"):
+            self.get_logger().warn(
+                f"Planner reported NO_SAFE_ROUTE at ({rx:.2f},{ry:.2f}); stopping safely."
+            )
+            self._emit_route_segment("abort")
+            self._transition("SAFE_STOP_NO_ROUTE", now_ns)
+        if self.state == "SAFE_STOP_NO_ROUTE":
             self._send_command(rx, ry, 0.0, "DUMP_HOLD", 0.0, False)
             return
 
@@ -668,22 +714,38 @@ class MissionStateMachineNode(Node):
                 return
 
         # MCJ boundary callout logs (Page 8 & Page 10)
-        if not self._mcj_announced_excavation and rx >= 7.05:
+        if not self._mcj_announced_excavation and in_excavation_zone(rx, ry):
             self._mcj_announced_excavation = True
             self.get_logger().info(f"[MCJ CALLOUT] Rover crossed into Excavation Zone at t={total_elapsed:.1f}s.")
-        if not self._mcj_announced_construction and self.state in ("RETURN_HIGH_SPEED", "REVERSE_TO_BERM", "ALIGN_OVAL_BERM") and rx <= 2.00 and ry <= 1.50:
+        if not self._mcj_announced_construction and self.state in ("RETURN_HIGH_SPEED", "REVERSE_TO_BERM", "ALIGN_OVAL_BERM", "RETURN_TO_CONSTRUCTION") and in_construction_zone(rx, ry):
             self._mcj_announced_construction = True
             self.get_logger().info(
                 f"[MCJ CALLOUT] Rover entered Construction Zone (Dump Autonomy Boundary, pre_aligned={self.pre_entry_aligned}) at t={total_elapsed:.1f}s."
             )
 
-        # Stuck-detection watchdog during active navigation phases
-        if self.state in ("OUTBOUND_HIGH_SPEED", "RETURN_HIGH_SPEED") and self._progress_t_ns is not None:
-            moved = math.hypot(rx - self._progress_xy[0], ry - self._progress_xy[1])
-            if moved > 0.25:
+        # Stuck-detection watchdog during active navigation phases (bounded)
+        nav_states = ("OUTBOUND_HIGH_SPEED", "RETURN_HIGH_SPEED", "RETURN_TO_CONSTRUCTION")
+        if self.state in nav_states and self._progress_t_ns is not None:
+            goal_d = (
+                math.hypot(rx - self._last_cmd_goal_xy[0], ry - self._last_cmd_goal_xy[1])
+                if self._last_cmd_goal_xy is not None else 0.0
+            )
+            if self._best_mission_goal_dist_m is None or goal_d < self._best_mission_goal_dist_m - 0.30:
+                self._best_mission_goal_dist_m = goal_d
                 self._progress_xy = (rx, ry)
                 self._progress_t_ns = now_ns
+                self._progress_watchdog_count = 0
             elif (now_ns - self._progress_t_ns) * 1e-9 > 14.0:
+                self._progress_watchdog_count += 1
+                if self._progress_watchdog_count >= self.max_progress_watchdog_triggers:
+                    self.get_logger().warn(
+                        f"Progress watchdog budget exhausted ({self._progress_watchdog_count} triggers) "
+                        f"at ({rx:.2f},{ry:.2f}); stopping safely (no traversable route)."
+                    )
+                    self._emit_route_segment("abort")
+                    self._transition("SAFE_STOP_NO_ROUTE", now_ns)
+                    self._send_command(rx, ry, 0.0, "DUMP_HOLD", 0.0, False)
+                    return
                 # Pick the lateral detour toward the arena centre rather than
                 # alternating blindly; then re-plan the return staging point so
                 # the detour actually changes the commanded goal.
@@ -694,15 +756,18 @@ class MissionStateMachineNode(Node):
                 self._stage_xy = None
                 self._progress_t_ns = now_ns
                 self.get_logger().warn(
-                    f"Progress watchdog triggered at ({rx:.2f},{ry:.2f}); "
-                    f"shifting target y by {self._recovery_offset_y:+.2f}m and re-planning"
+                    f"Progress watchdog triggered ({self._progress_watchdog_count}/{self.max_progress_watchdog_triggers}) "
+                    f"at ({rx:.2f},{ry:.2f}); shifting target y by {self._recovery_offset_y:+.2f}m and re-planning"
                 )
 
         # Cycle 1 explores and chooses the best path dynamically; Cycle 2+ reuses the stored Cycle 1 corridor.
         strip_shift = 0.12 * ((self.cycle - 1) % 3)
-        base_entry_y = min(3.40, 3.10 + strip_shift)
+        base_entry_y = min(3.40, EXCAVATION_DESTINATION_XY[1] + strip_shift)
         if self.cycle == 1:
-            tx_exc, ty_exc = self._safe_goal(7.62, max(0.65, min(4.35, base_entry_y + self._recovery_offset_y)))
+            tx_exc, ty_exc = self._safe_goal(
+                EXCAVATION_DESTINATION_XY[0],
+                max(0.65, min(4.35, base_entry_y + self._recovery_offset_y)),
+            )
             if self._cycle1_outbound_goal_xy is None:
                 self._cycle1_outbound_goal_xy = (tx_exc, ty_exc)
         elif self.enable_route_memory and self._cycle1_outbound_goal_xy is not None and abs(self._recovery_offset_y) < 1e-3:
@@ -710,7 +775,10 @@ class MissionStateMachineNode(Node):
             # validation never rejects the route with goal_changed.
             tx_exc, ty_exc = self._cycle1_outbound_goal_xy
         else:
-            tx_exc, ty_exc = self._safe_goal(7.62, max(0.65, min(4.35, base_entry_y + self._recovery_offset_y)))
+            tx_exc, ty_exc = self._safe_goal(
+                EXCAVATION_DESTINATION_XY[0],
+                max(0.65, min(4.35, base_entry_y + self._recovery_offset_y)),
+            )
             if self.cycle == 1:
                 self._cycle1_outbound_goal_xy = (tx_exc, ty_exc)
         # Longitudinal parallel straight-line N/S trench lanes (fresh undisturbed sand per pass, zero craters).
@@ -835,15 +903,36 @@ class MissionStateMachineNode(Node):
         elif self.state == "OUTBOUND_HIGH_SPEED":
             # Pre-spin conveyor and half-lower hinge only once aligned cleanly near Excavation Zone entry
             near_entry = rx >= 7.26 and math.hypot(tx_exc - rx, ty_exc - ry) < 0.85
-            pre_spin = 0.70 if near_entry else 0.0
-            pre_ang = 0.50 if near_entry else 0.0
+            pre_spin = 0.70 if near_entry and not self.navigation_only else 0.0
+            pre_ang = 0.50 if near_entry and not self.navigation_only else 0.0
             self._send_command(tx_exc, ty_exc, self.max_speed, "HIGH_SPEED_CRUISE", pre_spin, False, pre_ang)
-            if math.hypot(tx_exc - rx, ty_exc - ry) < 0.45 or rx >= 7.55:
+            arrived_excavation = in_excavation_zone(rx, ry) and (
+                math.hypot(tx_exc - rx, ty_exc - ry) < 0.45 or rx >= 7.55
+            )
+            if arrived_excavation:
                 self._emit_route_segment(
                     "complete", out_seg_type, "empty", (tx_exc, ty_exc),
                     {"x": round(rx, 3), "y": round(ry, 3), "yaw": round(self.rover_yaw, 3)},
                 )
-                self._transition("EXCAVATE_HIGH_TORQUE", now_ns)
+                if self.navigation_only:
+                    self._nav_arrival_status = "EXCAVATION_REACHED"
+                    self.get_logger().info(
+                        f"[NAVIGATION ONLY] Excavation Zone reached at ({rx:.2f},{ry:.2f}); "
+                        "proceeding to Construction Zone."
+                    )
+                    self._transition("RETURN_TO_CONSTRUCTION", now_ns)
+                else:
+                    self._transition("EXCAVATE_HIGH_TORQUE", now_ns)
+
+        elif self.state == "RETURN_TO_CONSTRUCTION":
+            cx, cy = CONSTRUCTION_DESTINATION_XY
+            self._send_command(cx, cy, self.max_speed, "HIGH_SPEED_CRUISE", 0.0, False, 0.0)
+            if in_construction_zone(rx, ry) or math.hypot(cx - rx, cy - ry) < 0.45:
+                self._nav_arrival_status = "CONSTRUCTION_REACHED"
+                self.get_logger().info(
+                    f"[NAVIGATION ONLY] Construction Zone reached at ({rx:.2f},{ry:.2f}); mission complete."
+                )
+                self._transition("MISSION_COMPLETE", now_ns)
 
         elif self.state == "EXCAVATE_HIGH_TORQUE":
             self.pre_entry_aligned = False
@@ -996,7 +1085,7 @@ class MissionStateMachineNode(Node):
             self._send_command(sx, sy, min(self.max_speed, 0.36), "PRE_ENTRY_ALIGN", 0.0, False, 0.0, goal_yaw=dump_yaw)
             dist_stage = math.hypot(sx - rx, sy - ry)
             yaw_err = abs(math.atan2(math.sin(dump_yaw - self.rover_yaw), math.cos(dump_yaw - self.rover_yaw)))
-            outside_zone = not (rx <= 2.00 and ry <= 1.50)
+            outside_zone = not in_construction_zone(rx, ry)
             if (dist_stage <= 0.28 and yaw_err <= 0.14) or (state_elapsed >= 5.5 and yaw_err <= 0.25) or state_elapsed >= 9.0:
                 self.pre_entry_aligned = outside_zone and (yaw_err <= 0.26)
                 self.get_logger().info(
@@ -1096,7 +1185,10 @@ class MissionStateMachineNode(Node):
                         nxt_tx, nxt_ty = self._cycle1_outbound_goal_xy
                     else:
                         nxt_strip = 0.12 * ((self.cycle - 1) % 3)
-                        nxt_tx, nxt_ty = self._safe_goal(7.62, min(3.40, 3.10 + nxt_strip))
+                        nxt_tx, nxt_ty = self._safe_goal(
+                            EXCAVATION_DESTINATION_XY[0],
+                            min(3.40, EXCAVATION_DESTINATION_XY[1] + nxt_strip),
+                        )
                     self._emit_route_segment("start", "outbound_berm", "empty", (nxt_tx, nxt_ty))
                     self._transition("START_HIGH_TORQUE_LAUNCH", now_ns)
                 else:
@@ -1113,10 +1205,10 @@ class MissionStateMachineNode(Node):
         ma = MarkerArray()
         stamp = self.get_clock().now().to_msg()
         zones = [
-            (0, 1.0,         3.25,        2.0,  3.5,  (0.2, 0.8, 0.3, 0.25), Marker.CUBE),
-            (1, 1.0,         0.75,        2.0,  1.5,  (0.2, 0.4, 0.8, 0.25), Marker.CUBE),
-            (2, self.berm_x, self.berm_y, 1.25, 0.90, (0.9, 0.2, 0.2, 0.55), Marker.CYLINDER),
-            (3, 8.25,        2.50,        1.5,  5.0,  (0.85, 0.3, 0.55, 0.22), Marker.CUBE),
+            (0, *STARTING_ZONE.center, *STARTING_ZONE.size, (0.2, 0.8, 0.3, 0.25), Marker.CUBE),
+            (1, *CONSTRUCTION_ZONE.center, *CONSTRUCTION_ZONE.size, (0.2, 0.4, 0.8, 0.25), Marker.CUBE),
+            (2, self.berm_x, self.berm_y, *BERM_SIZE_XY, (0.9, 0.2, 0.2, 0.55), Marker.CYLINDER),
+            (3, *EXCAVATION_ZONE.center, *EXCAVATION_ZONE.size, (0.85, 0.3, 0.55, 0.22), Marker.CUBE),
         ]
         for zid, zx, zy, sx, sy, col, mtype in zones:
             m = Marker()

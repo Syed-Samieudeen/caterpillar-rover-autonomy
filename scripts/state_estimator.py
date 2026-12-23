@@ -28,6 +28,7 @@ import numpy as np
 import rclpy
 import yaml
 from navigation_core import PlanarEKF
+from arena_zones import INITIAL_ROVER_POSE
 from cv_bridge import CvBridge
 from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import Odometry
@@ -76,9 +77,9 @@ class StateEstimatorNode(Node):
             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          "config", "sensor_calibration.yaml"),
         )
-        self.declare_parameter("initial_world_x", 1.00)
-        self.declare_parameter("initial_world_y", 3.25)
-        self.declare_parameter("initial_world_yaw", 0.0)
+        self.declare_parameter("initial_world_x", INITIAL_ROVER_POSE[0])
+        self.declare_parameter("initial_world_y", INITIAL_ROVER_POSE[1])
+        self.declare_parameter("initial_world_yaw", INITIAL_ROVER_POSE[2])
         self.declare_parameter("cam_mount_x", 0.370)
         self.declare_parameter("cam_mount_y_left", 0.125)
         self.declare_parameter("cam_mount_z", 0.255)

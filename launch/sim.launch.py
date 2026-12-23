@@ -57,6 +57,7 @@ def generate_launch_description():
     crater_range_m = LaunchConfiguration("crater_range_m")
     exclude_competition_crater_zones = LaunchConfiguration("exclude_competition_crater_zones")
     clean_excavation_zone = LaunchConfiguration("clean_excavation_zone")
+    navigation_only = LaunchConfiguration("navigation_only")
 
     robot_description = ParameterValue(
         Command(["xacro ", xacro_file, " rover_name:=", rover_name]),
@@ -188,6 +189,7 @@ def generate_launch_description():
             "max_cycles": max_cycles,
             "scan_for_aruco_lock": scan_for_aruco_lock,
             "enable_route_memory": enable_route_memory,
+            "navigation_only": navigation_only,
         }],
         output="screen",
     )
@@ -240,6 +242,7 @@ def generate_launch_description():
             DeclareLaunchArgument("crater_range_m", default_value="3.50"),
             DeclareLaunchArgument("exclude_competition_crater_zones", default_value="false"),
             DeclareLaunchArgument("clean_excavation_zone", default_value="false"),
+            DeclareLaunchArgument("navigation_only", default_value="false"),
             SetEnvironmentVariable("IGN_IP", "127.0.0.1"),
             SetEnvironmentVariable("ROS_LOCALHOST_ONLY", "1"),
             SetEnvironmentVariable("OMP_NUM_THREADS", compute_threads),

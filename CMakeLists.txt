@@ -14,6 +14,8 @@ install(
     scripts/stereo_calibration_tool.py
     scripts/sensor_calibration_tool.py
     scripts/simulation_scenarios.py
+    scripts/arena_zones.py
+    scripts/nav_validation_harness.py
     scripts/navigation_core.py
     scripts/state_estimator.py
     scripts/obstacle_gap_mapper.py

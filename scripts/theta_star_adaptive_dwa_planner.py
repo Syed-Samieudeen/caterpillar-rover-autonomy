@@ -28,6 +28,7 @@ from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import Bool, Float32, String, UInt8MultiArray
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from arena_zones import INITIAL_ROVER_POSE
 from route_memory_manager import RouteMemoryManager
 from route_replay_controller import RouteReplayController
 from route_validator import RouteValidator
@@ -52,8 +53,8 @@ class ThetaStarAdaptiveDwaNode(Node):
     def __init__(self) -> None:
         super().__init__("theta_star_adaptive_dwa_planner")
 
-        self.declare_parameter("spawn_world_x", 1.00)
-        self.declare_parameter("spawn_world_y", 3.25)
+        self.declare_parameter("spawn_world_x", INITIAL_ROVER_POSE[0])
+        self.declare_parameter("spawn_world_y", INITIAL_ROVER_POSE[1])
         self.declare_parameter("max_linear_speed", 1.05)
         self.declare_parameter("max_angular_speed", 1.65)
         self.declare_parameter("max_lin_accel", 2.40)
@@ -76,6 +77,10 @@ class ThetaStarAdaptiveDwaNode(Node):
         self.declare_parameter("allow_imu_less", False)
         self.declare_parameter("use_rl_policy", True)
         self.declare_parameter("rl_policy_path", os.path.join(pkg_root, "config", "rl_nav_policy.npz"))
+        # Bound all recovery loops: after this many independent recovery attempts
+        # without meaningful progress, latch a safe stop instead of retrying forever.
+        self.declare_parameter("max_recovery_attempts", 6)
+        self.declare_parameter("no_route_timeout_s", 8.0)
 
         self.spawn_x = float(self.get_parameter("spawn_world_x").value)
         self.spawn_y = float(self.get_parameter("spawn_world_y").value)
@@ -92,6 +97,8 @@ class ThetaStarAdaptiveDwaNode(Node):
         self.allow_imu_less = bool(self.get_parameter("allow_imu_less").value)
         self.use_rl_policy = bool(self.get_parameter("use_rl_policy").value)
         self.rl_policy_path = str(self.get_parameter("rl_policy_path").value)
+        self.max_recovery_attempts = max(1, int(self.get_parameter("max_recovery_attempts").value))
+        self.no_route_timeout_s = max(2.0, float(self.get_parameter("no_route_timeout_s").value))
         self.rl_policy = RLNavigatorPolicy.load(self.rl_policy_path) if self.use_rl_policy else None
         if self.rl_policy is not None:
             self.get_logger().info(f"Loaded RL navigation policy from {self.rl_policy_path}")
@@ -167,6 +174,15 @@ class ThetaStarAdaptiveDwaNode(Node):
         self._progress_xy = (self.spawn_x, self.spawn_y)
         self._progress_s = 0.0
         self._avoid_regions = []
+        self._recovery_attempts = 0
+        self._recovery_total = 0
+        self._recovery_dir_hist = []
+        self._wall_escape_attempts = 0
+        self._stall_replan_attempts = 0
+        self._no_route_since_s = None
+        self._no_safe_route = False
+        self._no_safe_route_reason = ""
+        self._last_no_safe_route_status_s = -10.0
 
         self.create_subscription(Odometry, "odometry/filtered", self._on_filtered_odom, 10)
         self.create_subscription(Odometry, "odom", self._on_raw_odom, 10)
@@ -362,7 +378,29 @@ class ThetaStarAdaptiveDwaNode(Node):
             self.goal_yaw = None
         if new_goal != self.goal_world:
             self.goal_world = new_goal
+            self._best_goal_dist_m = None
             self._plan_tick = 0
+
+    def _reset_recovery_budget(self) -> None:
+        """Clear recovery counters after a new mission leg or real progress."""
+        self._recovery_attempts = 0
+        self._recovery_dir_hist = []
+        self._wall_escape_attempts = 0
+        self._stall_replan_attempts = 0
+        self._no_route_since_s = None
+        self._no_safe_route = False
+        self._no_safe_route_reason = ""
+        self._best_goal_dist_m = None
+
+    def _enter_no_safe_route(self, now_s: float, reason: str) -> None:
+        """Latch a bounded safe stop when no traversable recovery exists."""
+        if not getattr(self, "_no_safe_route", False):
+            self._no_safe_route = True
+            self._no_safe_route_reason = reason
+            self.get_logger().warn(f"[NO SAFE ROUTE] Stopping safely: {reason}")
+        if (now_s - getattr(self, "_last_no_safe_route_status_s", -10.0)) >= 1.0:
+            self._last_no_safe_route_status_s = now_s
+            self._publish_route_status("NO_SAFE_ROUTE", "INVALID", reason, now_s)
 
     def _on_speed_limit(self, msg: Float32) -> None:
         limit = max(0.0, min(self.max_hw_speed, float(msg.data)))
@@ -1019,7 +1057,19 @@ class ThetaStarAdaptiveDwaNode(Node):
                 clear_pen = pen_c
                 valid = ~blk_c
         if not np.any(valid):
+            was_blocked = bool(getattr(self, "_dwa_blocked_flag", False))
             self._dwa_blocked_flag = True
+            max_att = max(1, int(getattr(self, "max_recovery_attempts", 6)))
+            att = int(getattr(self, "_recovery_attempts", 0))
+            if not was_blocked:
+                att += 1
+                self._recovery_attempts = att
+                self._recovery_total = int(getattr(self, "_recovery_total", 0)) + 1
+            if att >= max_att:
+                enter = getattr(self, "_enter_no_safe_route", None)
+                if enter is not None:
+                    enter(now_ns * 1e-9, "local_dwa_no_admissible_trajectory")
+                    return cmd
             turn_w = 1.25 if heading_err >= 0 else -1.25
             # Prefer pivoting in place; if the inflated start cell blocks pivots, still
             # command a slow pivot (unknown sweep is allowed at v=0) to regain heading.
@@ -1186,10 +1236,29 @@ class ThetaStarAdaptiveDwaNode(Node):
         elif ry > h_m - band:
             uy = -1.0
         if ux != 0.0 or uy != 0.0:
+            prev_dir = getattr(self, "_wall_escape_dir", None)
+            if now_ns >= getattr(self, "_wall_escape_until_ns", 0) or prev_dir != (ux, uy):
+                max_att = max(1, int(getattr(self, "max_recovery_attempts", 6)))
+                wall_att = int(getattr(self, "_wall_escape_attempts", 0))
+                if wall_att >= max_att:
+                    enter = getattr(self, "_enter_no_safe_route", None)
+                    if enter is not None:
+                        enter(now_ns * 1e-9, "wall_band_recovery_budget_exhausted")
+                        return Twist()
+                self._wall_escape_attempts = wall_att + 1
+                self._recovery_total = int(getattr(self, "_recovery_total", 0)) + 1
+                self._wall_escape_start_ns = now_ns
             self._wall_escape_dir = (ux, uy)
             self._wall_escape_until_ns = now_ns + int(2.5e9)
         if now_ns >= getattr(self, "_wall_escape_until_ns", 0):
             return None
+        # A continuous wall-band escape that never reaches the interior is a deadlock.
+        wall_start = getattr(self, "_wall_escape_start_ns", now_ns)
+        if (now_ns - wall_start) > int(12.0e9):
+            enter = getattr(self, "_enter_no_safe_route", None)
+            if enter is not None:
+                enter(now_ns * 1e-9, "wall_band_no_exit")
+                return Twist()
         ux, uy = getattr(self, "_wall_escape_dir", (0.0, 0.0))
         if ux == 0.0 and uy == 0.0:
             return None
@@ -1244,11 +1313,20 @@ class ThetaStarAdaptiveDwaNode(Node):
             self._stuck_ref_xy = (rx, ry)
             self._stuck_ref_s = now_s
             self._stuck_until_ns = 0
+            if int(getattr(self, "_recovery_attempts", 0)) > 0:
+                self._reset_recovery_budget()
             return None
         if now_ns >= int(getattr(self, "_stuck_until_ns", 0)):
             ref_s = float(getattr(self, "_stuck_ref_s", now_s))
             if now_s - ref_s < 6.5:
                 return None
+            max_att = max(1, int(getattr(self, "max_recovery_attempts", 6)))
+            attempts = int(getattr(self, "_recovery_attempts", 0))
+            if attempts >= max_att:
+                enter = getattr(self, "_enter_no_safe_route", None)
+                if enter is not None:
+                    enter(now_s, "stuck_recovery_budget_exhausted")
+                    return Twist()
             left = min(
                 float(getattr(self, "tof_min_left", 2.0)),
                 float(getattr(self, "tof_min_fl", 2.0)),
@@ -1257,7 +1335,14 @@ class ThetaStarAdaptiveDwaNode(Node):
                 float(getattr(self, "tof_min_right", 2.0)),
                 float(getattr(self, "tof_min_fr", 2.0)),
             )
-            self._stuck_turn = 1.0 if left >= right else -1.0
+            hist = list(getattr(self, "_recovery_dir_hist", []))
+            # First attempt turns toward the larger side clearance; later attempts
+            # alternate so the rover never repeats the same failed escape manoeuvre.
+            self._stuck_turn = (-hist[-1] if hist else (1.0 if left >= right else -1.0))
+            hist.append(self._stuck_turn)
+            self._recovery_dir_hist = hist
+            self._recovery_attempts = attempts + 1
+            self._recovery_total = int(getattr(self, "_recovery_total", 0)) + 1
             self._stuck_until_ns = now_ns + int(1.6e9)
             self._stuck_ref_xy = (rx, ry)
             self._stuck_ref_s = now_s
@@ -1429,6 +1514,7 @@ class ThetaStarAdaptiveDwaNode(Node):
         val_goal = (float(goal_l[0]), float(goal_l[1])) if goal_l else (self.goal_world or (0.0, 0.0))
 
         self.route_memory.start_segment(seg_type, payload_state, cycle, now_s)
+        self._reset_recovery_budget()
         self._cached_path = []
         self._plan_tick = 0
         self.replay_ctrl.reset()
@@ -1665,6 +1751,21 @@ class ThetaStarAdaptiveDwaNode(Node):
         if self._pending_segment_cfg is not None:
             self._activate_pending_segment(now_s)
 
+        if self._no_safe_route:
+            if (now_s - self._last_no_safe_route_status_s) >= 2.0:
+                self._last_no_safe_route_status_s = now_s
+                self._publish_route_status(
+                    "NO_SAFE_ROUTE", "INVALID",
+                    getattr(self, "_no_safe_route_reason", "no_safe_route"), now_s,
+                )
+            self._last_cmd = (0.0, 0.0)
+            self.cmd_pub.publish(Twist())
+            tel = self._compute_torque_telemetry(0.0, 0.0)
+            s = String()
+            s.data = json.dumps(tel)
+            self.torque_pub.publish(s)
+            return
+
         if self.torque_profile == "LOCALIZE_SCAN" and self.speed_limit >= 0.05:
             v, w = self._ramp_cmd(0.0, 0.55)
             cmd = Twist()
@@ -1829,14 +1930,32 @@ class ThetaStarAdaptiveDwaNode(Node):
                     )
 
         if use_global:
-            if math.dist((rx, ry), self._progress_xy) > .22:
+            # Only *net progress toward the goal* clears the recovery budget and
+            # the stall clock. Motion that oscillates between two blocked detours
+            # must keep accumulating recovery attempts so it cannot loop forever.
+            goal_dist = math.hypot(gx - rx, gy - ry)
+            best_dist = getattr(self, "_best_goal_dist_m", None)
+            if best_dist is None or goal_dist < best_dist - 0.30:
+                self._best_goal_dist_m = goal_dist
                 self._progress_xy, self._progress_s = (rx, ry), now_s
+                self._reset_recovery_budget()
+                self._best_goal_dist_m = goal_dist
             if self._progress_s == 0.0:
                 self._progress_s = now_s
             actively_turning = abs(self.actual_vx) < 0.06 and abs(self.actual_wz) > 0.35
-            # Bound spin time too so circling in place triggers avoidance & replanning
-            stalled = (now_s - self._progress_s) > (7.5 if actively_turning else 4.5)
+            # Bound spin time and local oscillation so stuck arcs trigger avoidance & replanning
+            stalled = (now_s - self._progress_s) > (7.5 if actively_turning else 5.5)
             if stalled:
+                self._stall_replan_attempts = int(getattr(self, "_stall_replan_attempts", 0)) + 1
+                if self._stall_replan_attempts >= 2 * self.max_recovery_attempts:
+                    self._enter_no_safe_route(now_s, "repeated_stall_no_traversable_route")
+                    self._last_cmd = (0.0, 0.0)
+                    self.cmd_pub.publish(Twist())
+                    tel = self._compute_torque_telemetry(0.0, 0.0)
+                    s = String()
+                    s.data = json.dumps(tel)
+                    self.torque_pub.publish(s)
+                    return
                 if len(self._cached_path) >= 2:
                     avoid, _, _ = self._polyline_lookahead(self._cached_path, rx, ry, .75)
                     self._avoid_regions.append((*avoid, now_s + 8.0))
@@ -1867,8 +1986,20 @@ class ThetaStarAdaptiveDwaNode(Node):
                 if not cand_path:
                     self._last_failed_plan_s = now_s
                     self._failed_plan_goal = (gx, gy)
+                    if self._no_route_since_s is None:
+                        self._no_route_since_s = now_s
+                    elif (now_s - self._no_route_since_s) >= self.no_route_timeout_s:
+                        self._enter_no_safe_route(now_s, "no_feasible_global_route")
+                        self._last_cmd = (0.0, 0.0)
+                        self.cmd_pub.publish(Twist())
+                        tel = self._compute_torque_telemetry(0.0, 0.0)
+                        s = String()
+                        s.data = json.dumps(tel)
+                        self.torque_pub.publish(s)
+                        return
                 else:
                     self._failed_plan_goal = None
+                    self._no_route_since_s = None
                 accept_cand = bool(cand_path) and must_replan
                 if periodic_check and len(cand_path) >= 2 and self._cached_path:
                     # Prefer meaningfully safer/lower-cost corridor ahead before getting close to obstacles.

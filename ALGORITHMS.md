@@ -13,7 +13,9 @@ The implementation and its validation limits are summarized in [README.md](READM
 | `navigation_core.py` | Clearance-weighted A* and supercover, cost-preserving route smoothing |
 | `theta_star_adaptive_dwa_planner.py` | Global routing integration and sampled DWA with braking checks; historical filename retained |
 | `route_memory_manager.py`, `route_validator.py`, `route_replay_controller.py` | Optional persistent-route recording/reuse with current-map validation; disabled by default |
-| `mission_state_machine.py` | Mission sequence, direct berm goal, near-goal alignment, explicitly estimated excavation telemetry |
+| `arena_zones.py` | Verified 9m x 5m world-frame zone map, spawn pose, mission order and destination coordinates |
+| `mission_state_machine.py` | Mission sequence, direct berm goal, near-goal alignment, bounded progress watchdog, navigation-only mode, explicitly estimated excavation telemetry |
+| `nav_validation_harness.py` | Sensor-injection integration harness driving the real ROS nodes across eight navigation scenarios (no Gazebo physics) |
 | `simulation_scenarios.py` | Rigid-terrain friction and fixed-payload stress worlds with mass/inertia changes |
 | `ov9281_stereo_driver.py` | USB capture adapter requiring calibration and verified external synchronization for physical operation |
 | `arduino_hardware_bridge.py` | Serial bridge; invalid sensor readings are not published as valid IMU/IR data |

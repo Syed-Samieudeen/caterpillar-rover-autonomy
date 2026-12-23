@@ -108,6 +108,7 @@ def main() -> None:
     parser.add_argument("--no-rviz", action="store_true", help="Disable RViz2 GUI")
     parser.add_argument("--headless", action="store_true", help="Run Gazebo headless (-s) without GUI or RViz2")
     parser.add_argument("--use-ground-truth", action="store_true", help="Use Gazebo ground_truth/odom instead of EKF+VO")
+    parser.add_argument("--navigation-only", action="store_true", help="Run STARTING -> EXCAVATION -> CONSTRUCTION navigation without excavation/dump dwell")
     parser.add_argument("--max-speed", type=float, default=0.62, help="Max rover linear speed m/s (default 0.62 for 60RPM IG32)")
     parser.add_argument("--berm-rel-x", type=float, default=1.00, help="Target berm X m from Starting Zone top-left (default 1.00)")
     parser.add_argument("--berm-rel-y", type=float, default=4.25, help="Target berm Y m down from Starting Zone top-left (default 4.25)")
@@ -289,6 +290,7 @@ def main() -> None:
             "-p", f"max_cycles:={args.max_cycles}",
             "-p", f"scan_for_aruco_lock:={'true' if args.scan_aruco_lock else 'false'}",
             "-p", f"enable_route_memory:={'false' if args.disable_route_memory else 'true'}",
+            "-p", f"navigation_only:={'true' if args.navigation_only else 'false'}",
         ]),
     ]
     for fname, extra_args in node_specs:

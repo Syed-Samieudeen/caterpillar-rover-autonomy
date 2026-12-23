@@ -24,6 +24,7 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import rclpy
 import rclpy.node as _rclpy_node
@@ -313,6 +314,60 @@ def _simulate_stereo_cloud(scene: Scene, pose: Tuple[float, float, float], t: fl
     return msg
 
 
+def _simulate_stereo_pair(scene: Scene, pose: Tuple[float, float, float], t: float,
+                          rng: np.random.Generator) -> Tuple[Image, Image]:
+    """Render a simple L/R OV9281-like mono8 pair for the headed stereo distance UI.
+
+    Uses the calibrated simulation geometry (640x360 at proc scale, hfov=1.611 rad,
+    baseline=0.2441 m, camera pitch=0.14 rad). Rocks are projected at their true
+    disparity so StereoSGBM in stereo_fast_avoid_sim.py recovers distance from the
+    image pair alone — never from scene ground truth.
+    """
+    w, h = 640, 360
+    fx = (w * 0.5) / math.tan(1.611 * 0.5)
+    cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
+    baseline = 0.2441
+    pitch = 0.14
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    yy, xx = np.mgrid[0:h, 0:w]
+    sand = (158.0 + 12.0 * np.sin(0.09 * xx + 0.05 * yy)
+            + 6.0 * np.cos(0.17 * yy) + rng.normal(0.0, 4.0, (h, w)))
+    base = np.clip(sand, 0, 255).astype(np.uint8)
+    rx, ry, ryaw = pose
+    cy_r, sy_r = math.cos(ryaw), math.sin(ryaw)
+    frames = [base.copy(), base.copy()]
+    for cam_i, y_off in enumerate((+0.5 * baseline, -0.5 * baseline)):
+        img = frames[cam_i]
+        for cx_w, cy_w, rad, h_rock in scene.rocks:
+            dx = cx_w - rx
+            dy = cy_w - ry
+            X = cy_r * dx + sy_r * dy - CAM_X
+            Y = -sy_r * dx + cy_r * dy - y_off
+            Z = 0.5 * h_rock - CAM_Z
+            z_cam = X * cp - Z * sp
+            if z_cam < 0.32:
+                continue
+            x_cam = -Y
+            y_cam = -X * sp + Z * cp
+            u = cx + fx * x_cam / z_cam
+            v = cy + fx * y_cam / z_cam
+            pr = max(3, int(round(fx * rad / z_cam)))
+            cv2.circle(img, (int(round(u)), int(round(v))), pr, 55, -1)
+            cv2.circle(img, (int(round(u)), int(round(v))), pr, 28, 1)
+    out = []
+    for cam_i, frame in enumerate(frames):
+        msg = Image()
+        msg.header.stamp = _stamp(t)
+        msg.header.frame_id = "stereo_left_optical_frame" if cam_i == 0 else "stereo_right_optical_frame"
+        msg.height = h
+        msg.width = w
+        msg.encoding = "mono8"
+        msg.step = w
+        msg.data = frame.tobytes()
+        out.append(msg)
+    return out[0], out[1]
+
+
 class Driver(Node):
     """Publishes synthetic sensor messages and integrates /cmd_vel into true pose."""
 
@@ -343,6 +398,8 @@ class Driver(Node):
         for face in TOF_FACES:
             self.tof_pub[face[0]] = self.create_publisher(LaserScan, face[0], 5)
         self.cloud_pub = self.create_publisher(PointCloud2, "stereo/depth_points", 5)
+        self.left_img_pub = self.create_publisher(Image, "ov9281_left/image_raw", 5)
+        self.right_img_pub = self.create_publisher(Image, "ov9281_right/image_raw", 5)
         self.depth_img_pub = self.create_publisher(Image, "stereo/depth_image", 5)
         self.status_pub = self.create_publisher(String, "stereo/status", 5)
         self.clock_pub = self.create_publisher(Clock, "clock", 10)
@@ -366,8 +423,11 @@ class Driver(Node):
         pose = (self.pose[0], self.pose[1], self.pose[2])
         for face in TOF_FACES:
             self.tof_pub[face[0]].publish(_simulate_tof(self.scene, pose, face, self.sim_s, self.rng))
-        if self.step_count % 2 == 0:  # ~10 Hz stereo depth cloud
+        if self.step_count % 2 == 0:  # ~10 Hz stereo depth cloud + stereo image pair
             self.cloud_pub.publish(_simulate_stereo_cloud(self.scene, pose, self.sim_s, self.rng))
+            img_l, img_r = _simulate_stereo_pair(self.scene, pose, self.sim_s, self.rng)
+            self.left_img_pub.publish(img_l)
+            self.right_img_pub.publish(img_r)
         # Depth-image heartbeat for state estimator health (not used by obstacle mapper)
         img = Image()
         img.header.stamp = _stamp(self.sim_s)
@@ -594,7 +654,7 @@ def _spin_drain(executor: SingleThreadedExecutor, iterations: int = 400) -> None
 
 
 def run_scenario(name: str, timeout_s: float = 120.0, verbose: bool = False,
-                 launch_rviz: bool = False) -> dict:
+                 launch_rviz: bool = False, launch_stereo_ui: bool = False) -> dict:
     scene = build_scenario(name)
     # Scenario 4: a rock wall appears across the direct route after x >= 2.30 m.
     if name == "blocked_route":
@@ -659,6 +719,17 @@ def run_scenario(name: str, timeout_s: float = 120.0, verbose: bool = False,
         except Exception as exc:
             print(f"[RVIZ] Could not launch RViz2: {exc}", flush=True)
 
+    stereo_ui_proc = None
+    if launch_stereo_ui:
+        ui_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stereo_fast_avoid_sim.py")
+        try:
+            stereo_ui_proc = subprocess.Popen(
+                [sys.executable, ui_script, "--dry-run"], env=os.environ.copy()
+            )
+            print(f"[STEREO UI] Launched headed stereo distance UI (pid={stereo_ui_proc.pid})", flush=True)
+        except Exception as exc:
+            print(f"[STEREO UI] Could not launch UI: {exc}", flush=True)
+
     final_state = ""
     start_wall = time.monotonic()
     try:
@@ -686,12 +757,13 @@ def run_scenario(name: str, timeout_s: float = 120.0, verbose: bool = False,
                 pass
         executor.shutdown()
         rclpy.shutdown()
-        if rviz_proc is not None:
-            rviz_proc.terminate()
-            try:
-                rviz_proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                rviz_proc.kill()
+        for proc in (stereo_ui_proc, rviz_proc):
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
     last_tel = monitor.telemetry[-1] if monitor.telemetry else {}
     modes = sorted(set(monitor.health_modes))
@@ -765,6 +837,7 @@ def main() -> None:
     parser.add_argument("--out", default="/tmp/opencode/nav_validation_report.json")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--rviz", action="store_true", help="Launch RViz2 with config/rover_stereo.rviz (single scenario only)")
+    parser.add_argument("--stereo-ui", action="store_true", help="Launch headed stereo distance UI (stereo_fast_avoid_sim.py --dry-run)")
     args = parser.parse_args()
 
     if args.all:
@@ -798,7 +871,8 @@ def main() -> None:
     if not args.scenario:
         parser.error("provide --scenario or --all")
     result = run_scenario(args.scenario, timeout_s=args.timeout,
-                          verbose=args.verbose, launch_rviz=args.rviz)
+                          verbose=args.verbose, launch_rviz=args.rviz,
+                          launch_stereo_ui=args.stereo_ui)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         json.dump(result, f, indent=2)
